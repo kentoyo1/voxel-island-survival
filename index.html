@@ -1,0 +1,214 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<meta name="theme-color" content="#071720" />
+<meta name="description" content="方块海岛 · 求生 网页版：支持 2D / 3D 双版本，离线单文件，可直接部署到 GitHub Pages。" />
+<title>方块海岛 · 求生 — 网页版</title>
+<style>
+  :root{
+    --ink:#061720;--panel:rgba(11,31,45,.78);--line:rgba(181,230,231,.16);
+    --cream:#f8f2df;--muted:#a6bcc4;--muted-2:#7f9aa5;--mint:#7ce4bd;--gold:#ffd166;--orange:#ff9f5a;--coral:#ff7865;--sky:#7ad9ef;
+    --radius:22px;--shadow:0 24px 80px rgba(0,6,12,.5);
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;min-height:100%}
+  body{
+    background:#061720;color:var(--cream);
+    font-family:"Segoe UI","Microsoft YaHei","PingFang SC","Hiragino Sans GB",sans-serif;
+    -webkit-font-smoothing:antialiased;line-height:1.6;overflow-x:hidden;
+    background-image:
+      radial-gradient(ellipse 80% 55% at 78% -5%,rgba(255,180,84,.16),transparent 60%),
+      radial-gradient(ellipse 70% 60% at 8% 20%,rgba(46,166,168,.2),transparent 62%),
+      radial-gradient(ellipse 90% 60% at 50% 115%,rgba(25,86,119,.42),transparent 70%),
+      linear-gradient(180deg,#071a24 0%,#06141d 52%,#040d15 100%);
+  }
+  a{color:inherit;text-decoration:none}
+  .bg-grid{position:fixed;inset:0;z-index:-1;pointer-events:none;opacity:.3;
+    background-image:linear-gradient(rgba(124,228,189,.07) 1px,transparent 1px),linear-gradient(90deg,rgba(124,228,189,.07) 1px,transparent 1px);
+    background-size:56px 56px;mask-image:linear-gradient(180deg,#000 0%,transparent 72%);-webkit-mask-image:linear-gradient(180deg,#000 0%,transparent 72%);
+  }
+  .wrap{width:min(1140px,100%);margin:0 auto;padding:26px clamp(16px,4vw,40px) 48px}
+  .topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+  .brand{display:flex;align-items:center;gap:10px;font:700 10.5px/1.2 "Cascadia Code",Consolas,monospace;letter-spacing:.16em;color:var(--mint);text-transform:uppercase}
+  .brand .dot{width:8px;height:8px;border-radius:50%;background:var(--mint);box-shadow:0 0 14px var(--mint)}
+  .pill{padding:6px 12px;border-radius:999px;border:1px solid rgba(124,228,189,.24);background:rgba(124,228,189,.08);color:#bdf2dd;font-size:11px;white-space:nowrap}
+  .pill b{color:var(--gold);font-weight:700}
+
+  .hero{display:grid;grid-template-columns:minmax(0,1.04fr) minmax(0,.96fr);gap:clamp(22px,4vw,52px);align-items:center;margin-top:clamp(30px,5vw,58px)}
+  .eyebrow{display:inline-flex;align-items:center;gap:8px;padding:6px 11px;border-radius:999px;border:1px solid rgba(255,209,102,.25);background:rgba(255,209,102,.08);color:#ffe2a1;font-size:11px;font-weight:700;letter-spacing:.04em}
+  h1{margin:18px 0 0;font-size:clamp(46px,7.4vw,92px);line-height:.96;font-weight:900;letter-spacing:-.055em;text-shadow:0 14px 40px rgba(0,0,0,.4)}
+  h1 span{color:var(--gold);text-shadow:0 10px 36px rgba(255,180,84,.22)}
+  h1 small{display:inline-block;vertical-align:top;margin-left:8px;padding:5px 9px;border-radius:9px;background:rgba(124,228,189,.13);border:1px solid rgba(124,228,189,.3);color:var(--mint);font-size:.23em;line-height:1.2;letter-spacing:.02em;font-weight:800}
+  .lead{margin:20px 0 0;max-width:34em;color:#c4d6d8;font-size:clamp(13.5px,1.3vw,16px);line-height:1.85}
+  .lead b{color:#fff2cd;font-weight:700}
+  .chips{display:flex;flex-wrap:wrap;gap:7px;margin-top:20px}
+  .chip{padding:6px 10px;border-radius:8px;background:rgba(255,255,255,.055);border:1px solid rgba(255,255,255,.085);font-size:11px;color:#c5d8d8}
+  .chip::before{content:"";display:inline-block;width:5px;height:5px;border-radius:2px;background:var(--mint);margin-right:6px;vertical-align:1px;opacity:.85}
+
+  .shot{position:relative;border-radius:24px;padding:9px;background:linear-gradient(150deg,rgba(255,255,255,.16),rgba(255,255,255,.04));border:1px solid rgba(255,255,255,.14);box-shadow:0 36px 90px rgba(0,4,10,.6),inset 0 1px 0 rgba(255,255,255,.16);transform:rotate(.6deg)}
+  .shot img{display:block;width:100%;height:auto;border-radius:17px;box-shadow:0 10px 40px rgba(0,0,0,.35)}
+  .shot .tag{position:absolute;left:22px;top:22px;padding:5px 10px;border-radius:999px;background:rgba(6,20,29,.78);border:1px solid rgba(255,255,255,.16);font:600 10px/1.2 "Cascadia Code",Consolas,monospace;color:#e7f3ef;letter-spacing:.04em}
+  .shot figcaption{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 10px 5px;color:var(--muted);font-size:11px}
+  .shot figcaption b{color:var(--gold);font-weight:600}
+
+  .section-head{display:flex;align-items:flex-end;justify-content:space-between;gap:14px;flex-wrap:wrap;margin:clamp(38px,5vw,62px) 0 16px}
+  .section-head h2{margin:0;font-size:clamp(22px,2.6vw,30px);letter-spacing:-.02em;font-weight:900}
+  .section-head p{margin:0;color:var(--muted);font-size:12px}
+
+  .versions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}
+  .version{position:relative;display:flex;flex-direction:column;min-width:0;padding:clamp(20px,2.6vw,30px);border-radius:var(--radius);background:linear-gradient(155deg,rgba(18,43,58,.9),rgba(7,21,32,.92));border:1px solid var(--line);box-shadow:var(--shadow),inset 0 1px 0 rgba(255,255,255,.07);overflow:hidden;transition:transform .18s ease,border-color .18s ease}
+  .version::before{content:"";position:absolute;right:-70px;top:-80px;width:230px;height:230px;border-radius:50%;background:radial-gradient(circle,rgba(124,228,189,.13),transparent 67%);pointer-events:none}
+  .version.featured{border-color:rgba(255,209,102,.34);background:linear-gradient(155deg,rgba(25,47,58,.96),rgba(8,22,32,.95))}
+  .version.featured::before{background:radial-gradient(circle,rgba(255,180,84,.22),transparent 67%)}
+  .version:hover{transform:translateY(-3px);border-color:rgba(124,228,189,.4)}
+  .version.featured:hover{border-color:rgba(255,209,102,.58)}
+  .ver-top{position:relative;display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
+  .ver-icon{width:56px;height:56px;border-radius:17px;display:grid;place-items:center;font-size:30px;background:linear-gradient(145deg,rgba(255,209,102,.16),rgba(255,255,255,.035));border:1px solid rgba(255,209,102,.24);box-shadow:inset 0 1px 0 rgba(255,255,255,.09)}
+  .version:not(.featured) .ver-icon{background:linear-gradient(145deg,rgba(124,228,189,.14),rgba(255,255,255,.035));border-color:rgba(124,228,189,.24)}
+  .badge{padding:5px 9px;border-radius:999px;font-size:10px;font-weight:800;letter-spacing:.04em;color:#bdf2dd;background:rgba(124,228,189,.1);border:1px solid rgba(124,228,189,.25);white-space:nowrap}
+  .badge.gold{color:#2b1c06;background:linear-gradient(135deg,#ffe2a0,var(--gold));border-color:transparent}
+  .version h3{position:relative;margin:18px 0 0;font-size:clamp(23px,2.5vw,29px);line-height:1.15;font-weight:900;letter-spacing:-.02em}
+  .version h3 em{font-style:normal;color:var(--gold)}
+  .version .desc{position:relative;margin:8px 0 0;color:#b8cdd0;font-size:13px;line-height:1.75;min-height:3.4em}
+  .ver-list{position:relative;display:grid;gap:8px;margin:16px 0 22px;padding:0;list-style:none;font-size:12px;color:#d1e1df}
+  .ver-list li{display:flex;gap:8px;align-items:flex-start;line-height:1.55}
+  .ver-list li::before{content:"✓";flex:none;color:var(--mint);font-weight:900;font-size:11px;margin-top:2px}
+  .version.featured .ver-list li::before{color:var(--gold)}
+  .ver-foot{position:relative;margin-top:auto;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+  .go{display:inline-flex;align-items:center;justify-content:center;gap:10px;min-height:50px;padding:0 22px;border-radius:13px;font-weight:900;font-size:14px;letter-spacing:.01em;transition:transform .16s ease,filter .16s ease,box-shadow .16s ease;white-space:nowrap}
+  .go.gold{color:#2b1c06;background:linear-gradient(135deg,#ffe2a0,var(--gold) 55%,#ffae58);box-shadow:0 14px 34px rgba(255,166,76,.22),inset 0 1px 0 rgba(255,255,255,.65)}
+  .go.mint{color:#07231d;background:linear-gradient(135deg,#c2f7df,var(--mint) 55%,#5ed0a8);box-shadow:0 14px 34px rgba(80,210,160,.16),inset 0 1px 0 rgba(255,255,255,.55)}
+  .go:hover{filter:brightness(1.04);transform:translateY(-1px)}
+  .go span.arrow{font-size:18px;font-weight:500;line-height:1}
+  .go:focus-visible,a:focus-visible{outline:2px solid var(--gold);outline-offset:4px}
+  .ver-meta{font:500 10px/1.5 "Cascadia Code",Consolas,monospace;color:var(--muted-2)}
+
+  .tips{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:clamp(28px,4vw,44px)}
+  .tip{padding:16px 17px;border-radius:16px;background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.075)}
+  .tip .t-ico{display:inline-grid;place-items:center;width:30px;height:30px;border-radius:9px;background:rgba(124,228,189,.09);border:1px solid rgba(124,228,189,.16);font-size:15px;margin-bottom:8px}
+  .tip b{display:block;font-size:12.5px;color:#f3eedc;letter-spacing:.01em}
+  .tip p{margin:4px 0 0;font-size:11.5px;line-height:1.7;color:var(--muted)}
+  .tip kbd{display:inline-block;padding:1px 5px;border-radius:5px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.08);font:600 10px/1.4 "Cascadia Code",Consolas,monospace;color:#f1f4ea}
+
+  footer{margin-top:34px;padding-top:18px;border-top:1px solid rgba(255,255,255,.08);display:flex;justify-content:space-between;gap:10px 22px;flex-wrap:wrap;color:var(--muted-2);font-size:11px;line-height:1.7}
+  footer b{color:#b9cfcd;font-weight:600}
+  @media (max-width:860px){
+    .hero{grid-template-columns:1fr;gap:26px}
+    .shot{transform:none;max-width:640px}
+    .versions{grid-template-columns:1fr}
+    .tips{grid-template-columns:1fr}
+    .version .desc{min-height:0}
+    .wrap{padding-top:18px}
+  }
+  @media (max-width:420px){
+    h1{font-size:43px}
+    .ver-foot{align-items:stretch}
+    .go{flex:1;min-height:48px}
+    .ver-meta{text-align:center;width:100%}
+  }
+  @media (prefers-reduced-motion:reduce){
+    *,*::before,*::after{animation:none !important;transition:none !important}
+  }
+</style>
+</head>
+<body>
+<div class="bg-grid" aria-hidden="true"></div>
+<div class="wrap">
+  <header class="topbar">
+    <div class="brand"><span class="dot"></span> VOXEL ISLAND SURVIVAL · WEB EDITION</div>
+    <div class="pill">静态网页版 · <b>无需安装</b> · 适配 GitHub Pages</div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div>
+        <span class="eyebrow">🏝️ 网页版已就绪 · 2D / 3D 双版本</span>
+        <h1>方块海岛<br><span>求生</span><small>2D · 3D</small></h1>
+        <p class="lead">从海浪中醒来，探索方块群岛。采集、制作、点燃营火、建立军团，集齐三张海图，在夜色与风暴中活下来并讨伐风暴海皇。<b>选择你的画面版本，立即在浏览器里开始生存。</b></p>
+        <div class="chips">
+          <span class="chip">四张可选地图</span>
+          <span class="chip">8 步新手引导</span>
+          <span class="chip">昼夜与夜袭</span>
+          <span class="chip">军团与军械</span>
+          <span class="chip">存档导入 / 导出</span>
+          <span class="chip">内嵌配乐与音效</span>
+        </div>
+      </div>
+      <figure class="shot" style="margin:0">
+        <span class="tag">3D 版 · 实机画面</span>
+        <img src="preview-3d.png" alt="方块海岛 3D 版实机截图：风蚀石坛与风暴海皇" loading="eager" decoding="async" />
+        <figcaption><span>风蚀石坛 · 风暴海皇</span><span><b>真 3D</b> · 自由旋转视角</span></figcaption>
+      </figure>
+    </section>
+
+    <div class="section-head">
+      <h2>选择要玩的版本</h2>
+      <p>两个版本内容与规则一致，仅画面与操作视角不同；均为单个 HTML，资源全部内嵌。</p>
+    </div>
+
+    <section class="versions" aria-label="版本选择">
+      <article class="version featured">
+        <div class="ver-top">
+          <div class="ver-icon" aria-hidden="true">🧊</div>
+          <span class="badge gold">推荐 · 真 3D 画面</span>
+        </div>
+        <h3>方块海岛 <em>3D</em></h3>
+        <p class="desc">立方体群岛、立体地形与自由视角。镜头可拖动旋转、滚轮缩放，完整保留 2D 版的全部玩法与界面。</p>
+        <ul class="ver-list">
+          <li>Three.js 实时 3D 渲染：树林、矿石、营火、海皇巨像与军团士兵</li>
+          <li>第三人称跟随镜头，低配电脑自动切换流畅画质</li>
+          <li>完整 2D 版玩法：四张地图、8 步引导、军团军械、存档、Boss 战</li>
+        </ul>
+        <div class="ver-foot">
+          <a class="go gold" href="play-3d.html">开始 3D 版 <span class="arrow">→</span></a>
+          <span class="ver-meta">约 7.2 MB · 需要 WebGL</span>
+        </div>
+      </article>
+
+      <article class="version">
+        <div class="ver-top">
+          <div class="ver-icon" aria-hidden="true">🏝️</div>
+          <span class="badge">经典 · 轻量画面</span>
+        </div>
+        <h3>方块海岛 <em>2D</em></h3>
+        <p class="desc">经典 2D 斜视角方块海岛，轻量流畅，机房电脑也能顺畅游玩。同样拥有完整引导、军团、地图与风暴海皇主线。</p>
+        <ul class="ver-list">
+          <li>等距 2D 像素风画面，支持高清 / 流畅画质自动切换</li>
+          <li>按住左键采集、拖拽与按钮操作，手机触屏同样适配</li>
+          <li>与 3D 版同步更新：资源再生修复、无限金币模式等</li>
+        </ul>
+        <div class="ver-foot">
+          <a class="go mint" href="play-2d.html">开始 2D 版 <span class="arrow">→</span></a>
+          <span class="ver-meta">约 6.5 MB · 无需 WebGL</span>
+        </div>
+      </article>
+    </section>
+
+    <section class="tips" aria-label="游玩小贴士">
+      <div class="tip">
+        <span class="t-ico" aria-hidden="true">🎮</span>
+        <b>操作方式</b>
+        <p>电脑用 <kbd>WASD</kbd> 移动，<kbd>左键</kbd> 采集 / 攻击，<kbd>C</kbd> 制作，<kbd>G</kbd> 军团，<kbd>Tab</kbd> 海图，<kbd>Esc</kbd> 暂停。手机使用屏幕方向键与点击操作。</p>
+      </div>
+      <div class="tip">
+        <span class="t-ico" aria-hidden="true">💾</span>
+        <b>存档与进度</b>
+        <p>游戏不会自动保存进度，请用暂停菜单里的「导出存档 / 导入存档」保留进度。画质、配乐、引导状态和最佳记录保存在浏览器本地。</p>
+      </div>
+      <div class="tip">
+        <span class="t-ico" aria-hidden="true">∞</span>
+        <b>无限金币模式</b>
+        <p>按 <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>空格</kbd> 可随时开关无限金币，2D 与 3D 版均支持；金币显示为 ∞，建军、征兵和购买军械不扣费。</p>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <span><b>提示：</b>首次打开需要加载内嵌配乐与游戏代码，请稍等片刻；推荐使用 Chrome / Edge。3D 版在低配电脑上会自动切换流畅画质。</span>
+    <span>纯静态网站 · 无需后端与数据库 · 可部署到 GitHub Pages / Cloudflare Pages / Netlify</span>
+  </footer>
+</div>
+</body>
+</html>
