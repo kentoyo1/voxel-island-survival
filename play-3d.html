@@ -9929,6 +9929,68 @@ function r3AddDisc(group, radius) {
   group.add(disc);
   return disc;
 }
+function r3AddPivot(group, x, y, z) {
+  const p = new THREE.Group();
+  p.position.set(x, y, z);
+  group.add(p);
+  return p;
+}
+
+// 精细化建模：把一个角色的所有静态方块合并成一个带顶点色的网格，
+// 这样模型再碎也只占 1 次绘制调用（机房低配电脑也能承受）。
+const R3_VC_MAT = new THREE.MeshLambertMaterial({ vertexColors: true });
+const R3_GLOW_MAT = new THREE.MeshBasicMaterial({ vertexColors: true });
+const r3MergedCache = new Map();
+const r3BoxSrc = {
+  pos: r3UnitBox.attributes.position.array,
+  nor: r3UnitBox.attributes.normal.array,
+  idx: r3UnitBox.index.array,
+};
+function r3BoxGeo(parts) {
+  const n = parts.length;
+  const pos = new Float32Array(n * 72), nor = new Float32Array(n * 72), col = new Float32Array(n * 72);
+  const idx = new Uint16Array(n * 36);
+  const m = new THREE.Matrix4(), nm = new THREE.Matrix3(), q = new THREE.Quaternion(), e = new THREE.Euler();
+  const s = new THREE.Vector3(), tr = new THREE.Vector3(), c = new THREE.Color(), v = new THREE.Vector3();
+  let vi = 0, ii = 0;
+  for (const p of parts) {
+    s.set(p[0], p[1], p[2]);
+    e.set(p[8] || 0, p[7] || 0, p[9] || 0);
+    q.setFromEuler(e);
+    tr.set(p[4], p[5], p[6]);
+    m.compose(tr, q, s);
+    nm.getNormalMatrix(m);
+    c.set(p[3]);
+    for (let k = 0; k < 24; k++) {
+      const shade = r3BoxSrc.pos[k * 3 + 1] > 0 ? 1 : 0.8;
+      v.set(r3BoxSrc.pos[k * 3], r3BoxSrc.pos[k * 3 + 1], r3BoxSrc.pos[k * 3 + 2]).applyMatrix4(m);
+      pos[vi * 3] = v.x; pos[vi * 3 + 1] = v.y; pos[vi * 3 + 2] = v.z;
+      v.set(r3BoxSrc.nor[k * 3], r3BoxSrc.nor[k * 3 + 1], r3BoxSrc.nor[k * 3 + 2]).applyMatrix3(nm).normalize();
+      nor[vi * 3] = v.x; nor[vi * 3 + 1] = v.y; nor[vi * 3 + 2] = v.z;
+      col[vi * 3] = c.r * shade; col[vi * 3 + 1] = c.g * shade; col[vi * 3 + 2] = c.b * shade;
+      vi++;
+    }
+    for (let k = 0; k < 36; k++) idx[ii++] = r3BoxSrc.idx[k] + vi - 24;
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+  g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  g.setIndex(new THREE.BufferAttribute(idx, 1));
+  return g;
+}
+// parts: [w, h, d, color, x, y, z, ry, rx, rz]；cacheKey 相同的模型共用几何体
+function r3Merged(parts, glow, cacheKey) {
+  let geo = cacheKey ? r3MergedCache.get(cacheKey) : null;
+  if (!geo) {
+    geo = r3BoxGeo(parts);
+    if (cacheKey) r3MergedCache.set(cacheKey, geo);
+  }
+  const mesh = new THREE.Mesh(geo, glow ? R3_GLOW_MAT : R3_VC_MAT);
+  mesh.castShadow = !glow;
+  mesh.receiveShadow = !glow;
+  return mesh;
+}
 
 // ------------------------------- 初始化 -------------------------------
 function init3D() {
@@ -10172,13 +10234,39 @@ let r3WorldRef = null;
 let r3WorldSerial = 0;
 let r3FireItems = [];
 let r3FireSig = '';
-let r3TerrainMat = null, r3PropMat = null;
+let r3TerrainMat = null, r3PropMat = null, r3SpeckMat = null;
+let r3UnitBoxGrad = null, r3SpeckGeo = null;
+let r3Detail = 'high';
+let r3ShakeDirty = false;
+let r3SigShaking = false;
 
-function r3MakeInstanced(entries, material, castShadow, receiveShadow) {
+function r3EnsureMats() {
+  if (r3TerrainMat) return;
+  r3TerrainMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+  r3PropMat = new THREE.MeshLambertMaterial({ color: 0xffffff, vertexColors: true });
+  r3SpeckMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+  // 道具用的单位方块：顶部亮、底部略暗，叠出一点体积感（顶点色会与实例颜色相乘）
+  r3UnitBoxGrad = r3UnitBox.clone();
+  const cnt = r3UnitBoxGrad.attributes.position.count;
+  const col = new Float32Array(cnt * 3);
+  for (let i = 0; i < cnt; i++) {
+    const v = r3UnitBoxGrad.attributes.position.getY(i) > 0 ? 1 : 0.8;
+    col[i * 3] = v; col[i * 3 + 1] = v; col[i * 3 + 2] = v;
+  }
+  r3UnitBoxGrad.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  r3SpeckGeo = new THREE.PlaneGeometry(1, 1);
+  r3SpeckGeo.rotateX(-Math.PI / 2);
+}
+
+function r3MakeInstanced(entries, geo, material, castShadow, receiveShadow, decorFlags) {
   if (!entries.length) return null;
-  const mesh = new THREE.InstancedMesh(r3UnitBox, material, entries.length);
-  const tiles = new Array(entries.length);
-  for (let i = 0; i < entries.length; i++) {
+  const n = entries.length;
+  const mesh = new THREE.InstancedMesh(geo, material, n);
+  const tiles = new Array(n);
+  const aabb = new Float32Array(n * 6);
+  const baseX = new Float32Array(n);
+  let bx0 = Infinity, by0 = Infinity, bz0 = Infinity, bx1 = -Infinity, by1 = -Infinity, bz1 = -Infinity;
+  for (let i = 0; i < n; i++) {
     const e = entries[i];
     r3Dummy.position.set(e.x, e.y, e.z);
     r3Dummy.scale.set(e.sx, e.sy, e.sz);
@@ -10187,14 +10275,92 @@ function r3MakeInstanced(entries, material, castShadow, receiveShadow) {
     mesh.setMatrixAt(i, r3Dummy.matrix);
     mesh.setColorAt(i, r3Color.set(e.color));
     tiles[i] = e.tile || null;
+    baseX[i] = e.x;
+    const m = r3Dummy.matrix.elements;
+    const hx = (Math.abs(m[0]) + Math.abs(m[4]) + Math.abs(m[8])) * 0.5;
+    const hy = (Math.abs(m[1]) + Math.abs(m[5]) + Math.abs(m[9])) * 0.5;
+    const hz = (Math.abs(m[2]) + Math.abs(m[6]) + Math.abs(m[10])) * 0.5;
+    const o = i * 6;
+    aabb[o] = m[12] - hx; aabb[o + 1] = m[13] - hy; aabb[o + 2] = m[14] - hz;
+    aabb[o + 3] = m[12] + hx; aabb[o + 4] = m[13] + hy; aabb[o + 5] = m[14] + hz;
+    if (aabb[o] < bx0) bx0 = aabb[o];
+    if (aabb[o + 1] < by0) by0 = aabb[o + 1];
+    if (aabb[o + 2] < bz0) bz0 = aabb[o + 2];
+    if (aabb[o + 3] > bx1) bx1 = aabb[o + 3];
+    if (aabb[o + 4] > by1) by1 = aabb[o + 4];
+    if (aabb[o + 5] > bz1) bz1 = aabb[o + 5];
   }
   mesh.instanceMatrix.needsUpdate = true;
   if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
   mesh.userData.tiles = tiles;
+  mesh.userData.aabb = aabb;          // 每实例包围盒，供快速射线拾取
+  mesh.userData.baseX = baseX;        // 抖动动画的原始 x
+  mesh.userData.bounds = new Float32Array([bx0, by0, bz0, bx1, by1, bz1]);
+  mesh.userData.decor = decorFlags || null;
   mesh.frustumCulled = false;
   mesh.castShadow = castShadow;
   mesh.receiveShadow = receiveShadow;
   return mesh;
+}
+
+function r3MakeSpeckles(entries) {
+  if (!entries.length) return null;
+  const mesh = new THREE.InstancedMesh(r3SpeckGeo, r3SpeckMat, entries.length);
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    r3Dummy.position.set(e.x, e.y, e.z);
+    r3Dummy.scale.set(e.s, 1, e.s);
+    r3Dummy.rotation.set(0, e.ry || 0, 0);
+    r3Dummy.updateMatrix();
+    mesh.setMatrixAt(i, r3Dummy.matrix);
+    mesh.setColorAt(i, r3Color.set(e.color));
+  }
+  mesh.instanceMatrix.needsUpdate = true;
+  if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+  mesh.frustumCulled = false;
+  mesh.castShadow = false;
+  mesh.receiveShadow = true;
+  mesh.userData.noPick = true;
+  mesh.userData.terrain = true;
+  return mesh;
+}
+
+// 地表装饰：与 2D 版的 tile.decor（草簇 / 小花 / 贝壳 / 碎石）一一对应
+function r3DecorBoxes(t, wx, top, wz, out, low) {
+  const dec = t.decor;
+  if (!dec || !dec.length) return;
+  for (const d of dec) {
+    const ox = wx + (d.d - 0.5) * 0.56, oz = wz + ((d.d * 7.31) % 1 - 0.5) * 0.56;
+    const ry = d.d * TAU * 3;
+    if (low) {
+      if (d.type === 'tuft') out.push({ x: ox, y: top + 0.08, z: oz, sx: 0.22, sy: 0.16, sz: 0.2, color: '#3e8536', tile: t, decor: true });
+      else if (d.type === 'flower') out.push({ x: ox, y: top + 0.1, z: oz, sx: 0.12, sy: 0.2, sz: 0.12, color: d.c || '#ffd66e', tile: t, decor: true });
+      else if (d.type === 'shell') out.push({ x: ox, y: top + 0.03, z: oz, sx: 0.18, sy: 0.06, sz: 0.14, color: '#fff3dc', ry, tile: t, decor: true });
+      else out.push({ x: ox, y: top + 0.03, z: oz, sx: 0.18, sy: 0.06, sz: 0.13, color: '#7f8991', ry, tile: t, decor: true });
+      continue;
+    }
+    if (d.type === 'tuft') {
+      out.push({ x: ox, y: top + 0.11, z: oz, sx: 0.05, sy: 0.22, sz: 0.05, color: '#3e8536', ry, rz: 0.18, tile: t, decor: true });
+      out.push({ x: ox + 0.07, y: top + 0.13, z: oz + 0.02, sx: 0.05, sy: 0.26, sz: 0.05, color: '#4a9a3f', ry: ry + 1, rz: -0.2, tile: t, decor: true });
+      out.push({ x: ox - 0.05, y: top + 0.1, z: oz + 0.06, sx: 0.05, sy: 0.2, sz: 0.05, color: '#58a84a', ry: ry + 2, rz: 0.1, tile: t, decor: true });
+      out.push({ x: ox - 0.02, y: top + 0.08, z: oz - 0.07, sx: 0.05, sy: 0.16, sz: 0.05, color: '#3e8536', ry: ry + 3, rz: -0.12, tile: t, decor: true });
+    } else if (d.type === 'flower') {
+      out.push({ x: ox, y: top + 0.1, z: oz, sx: 0.035, sy: 0.2, sz: 0.035, color: '#408a3b', tile: t, decor: true });
+      out.push({ x: ox + 0.05, y: top + 0.07, z: oz, sx: 0.11, sy: 0.03, sz: 0.06, color: '#4d9450', rz: 0.4, tile: t, decor: true });
+      out.push({ x: ox, y: top + 0.22, z: oz, sx: 0.13, sy: 0.05, sz: 0.13, color: d.c || '#ffd66e', ry, tile: t, decor: true });
+      out.push({ x: ox, y: top + 0.255, z: oz, sx: 0.06, sy: 0.04, sz: 0.06, color: '#f2a93b', ry: ry + 0.8, tile: t, decor: true });
+      out.push({ x: ox + 0.1, y: top + 0.07, z: oz + 0.08, sx: 0.03, sy: 0.14, sz: 0.03, color: '#408a3b', tile: t, decor: true });
+      out.push({ x: ox + 0.1, y: top + 0.16, z: oz + 0.08, sx: 0.09, sy: 0.04, sz: 0.09, color: d.c || '#ffd66e', ry: ry + 0.5, tile: t, decor: true });
+    } else if (d.type === 'shell') {
+      out.push({ x: ox, y: top + 0.03, z: oz, sx: 0.18, sy: 0.06, sz: 0.13, color: '#fff3dc', ry, tile: t, decor: true });
+      out.push({ x: ox, y: top + 0.07, z: oz, sx: 0.1, sy: 0.04, sz: 0.07, color: '#f2c9b0', ry: ry + 0.3, tile: t, decor: true });
+      out.push({ x: ox + 0.13, y: top + 0.02, z: oz - 0.06, sx: 0.08, sy: 0.04, sz: 0.07, color: '#fbe6d2', ry: ry + 1.1, tile: t, decor: true });
+    } else {
+      out.push({ x: ox, y: top + 0.035, z: oz, sx: 0.2, sy: 0.07, sz: 0.14, color: '#7f8991', ry, tile: t, decor: true });
+      out.push({ x: ox + 0.1, y: top + 0.025, z: oz + 0.08, sx: 0.11, sy: 0.05, sz: 0.09, color: '#6c767e', ry: ry + 0.7, tile: t, decor: true });
+      out.push({ x: ox - 0.09, y: top + 0.02, z: oz - 0.07, sx: 0.08, sy: 0.04, sz: 0.08, color: '#acb6bd', ry: ry + 1.6, tile: t, decor: true });
+    }
+  }
 }
 
 function r3ObjectBoxes(t, wx, top, wz, out) {
@@ -10202,9 +10368,33 @@ function r3ObjectBoxes(t, wx, top, wz, out) {
   const seed = o.seed || 0;
   const P = (dx, dy, dz, w, h, d, color, ry, rx, rz) =>
     out.push({ x: wx + dx, y: top + dy, z: wz + dz, sx: w, sy: h, sz: d, color, ry: ry || 0, rx: rx || 0, rz: rz || 0, tile: t });
+  const H = (k) => hash01(t.x, t.y, k);
+  const hi = r3Detail === 'high';
   if (o.kind === 'tree') {
     const v = o.variant || 'oak';
     if (v === 'pine') {
+      if (hi) {
+        P(0, 0.07, 0, 0.42, 0.14, 0.42, '#5e432c', seed * 0.1);
+        P(0, 0.55, 0, 0.25, 1.1, 0.25, '#755139', seed * 0.1);
+        P(0.13, 0.5, 0.02, 0.02, 0.4, 0.06, '#5a3d2a');
+        P(-0.02, 0.78, -0.13, 0.06, 0.3, 0.02, '#5a3d2a');
+        const cols = ['#2e6247', '#3b7a52', '#4a8a5e', '#5b9a6a', '#6dae7b'];
+        const colsLo = ['#234f39', '#2c6145', '#38714d', '#458457', '#529462'];
+        const layers = [[1.46, 0.5], [1.18, 0.48], [0.92, 0.45], [0.68, 0.4], [0.44, 0.36]];
+        let y = 1.12;
+        for (let i = 0; i < layers.length; i++) {
+          const w = layers[i][0], h = layers[i][1];
+          const ry = seed + i * 0.5;
+          const tilt = i % 2 ? 0.06 : -0.06;
+          P(0, y + h / 2, 0, w, h, w, cols[i], ry, 0, tilt);
+          P(0, y + h / 2 - 0.02, 0, w * 0.8, h * 0.9, w * 0.8, cols[i], ry + Math.PI / 4, 0, tilt);
+          P(0, y + 0.03, 0, w * 0.92, 0.07, w * 0.92, colsLo[i], ry);
+          P(0, y + h - 0.01, 0, w * 0.5, 0.04, w * 0.5, '#86c58f', ry);
+          y += h * 0.8;
+        }
+        P(0, y + 0.1, 0, 0.14, 0.3, 0.14, '#7fbe86', seed);
+        return;
+      }
       P(0, 0.6, 0, 0.25, 1.2, 0.25, '#755139', seed * 0.1);
       const cols = ['#2e6247', '#3b7a52', '#4a8a5e', '#5b9a6a', '#6dae7b'];
       const layers = [[1.46, 0.5], [1.18, 0.48], [0.92, 0.45], [0.68, 0.4], [0.44, 0.36]];
@@ -10217,6 +10407,30 @@ function r3ObjectBoxes(t, wx, top, wz, out) {
       return;
     }
     if (v === 'palm') {
+      if (hi) {
+        let px = 0, py = 0;
+        for (let i = 0; i < 5; i++) {
+          const w = 0.27 - i * 0.014, h = 0.34;
+          const lean = 0.04 + i * 0.03;
+          P(px, py + h / 2, 0, w, h, w, i % 2 ? '#a9865b' : '#9d7850', seed * 0.1, 0, -lean);
+          P(px + Math.sin(lean) * h * 0.94, py + h - 0.01, 0, w + 0.03, 0.05, w + 0.03, '#7a5a3a', seed * 0.1, 0, -lean);
+          px += Math.sin(lean) * h; py += Math.cos(lean) * h;
+        }
+        const lx = px, ly = py + 0.02, lz = 0;
+        for (let i = 0; i < 6; i++) {
+          const a = seed + i * TAU / 6, c = Math.cos(a), s = Math.sin(a);
+          const col = i % 2 ? '#4f9b52' : '#63b465';
+          P(lx + c * 0.3, ly + 0.1, lz + s * 0.3, 0.56, 0.08, 0.3, col, -a, 0, 0.38);
+          P(lx + c * 0.68, ly + 0.16, lz + s * 0.68, 0.48, 0.07, 0.26, col, -a, 0, 0.06);
+          P(lx + c * 0.96, ly + 0.04, lz + s * 0.96, 0.36, 0.06, 0.2, '#7dc66d', -a, 0, -0.42);
+        }
+        P(lx, ly + 0.08, lz, 0.5, 0.2, 0.5, '#7dc66d', seed);
+        P(lx, ly + 0.2, lz, 0.28, 0.1, 0.28, '#93dd7b', seed);
+        P(lx + 0.14, ly - 0.12, lz + 0.1, 0.16, 0.16, 0.16, '#7a5432', seed);
+        P(lx - 0.12, ly - 0.14, lz - 0.08, 0.15, 0.15, 0.15, '#8a623a', seed);
+        P(lx + 0.02, ly - 0.16, lz - 0.16, 0.14, 0.14, 0.14, '#6e4a2c', seed);
+        return;
+      }
       P(0, 0.45, 0, 0.25, 0.9, 0.25, '#9d7850', seed * 0.1, 0, 0.04);
       P(0.1, 1.07, 0.02, 0.22, 0.48, 0.22, '#a9865b', seed * 0.1, 0, 0.08);
       P(0.2, 1.47, 0.05, 0.2, 0.42, 0.2, '#b69063', 0, 0, 0.1);
@@ -10231,23 +10445,89 @@ function r3ObjectBoxes(t, wx, top, wz, out) {
       return;
     }
     const birch = v === 'birch';
+    if (!hi) {
+      const trunkCol = birch ? '#e7dfcf' : '#7b5438';
+      const c1 = birch ? '#8fc45d' : '#5da34f';
+      const c2 = birch ? '#a6d475' : '#73b65b';
+      const c3 = birch ? '#7ab650' : '#4e9344';
+      const th = 1.35;
+      P(0, th / 2, 0, 0.25, th, 0.25, trunkCol, seed * 0.1);
+      P(0, th + 0.3, 0, 1.5, 0.7, 1.5, c1, seed * 0.3);
+      P(0.48, th + 0.08, 0.24, 0.78, 0.6, 0.78, c2, seed * 0.5);
+      P(-0.42, th + 0.36, -0.22, 0.86, 0.62, 0.86, c3, seed * 0.6);
+      P(0.05, th + 0.8, 0.06, 1.05, 0.58, 1.05, c2, seed * 0.7);
+      P(-0.06, th + 1.18, -0.03, 0.68, 0.45, 0.68, c1, seed * 0.8);
+      return;
+    }
     const trunkCol = birch ? '#e7dfcf' : '#7b5438';
+    const trunkD = birch ? '#cfc6b4' : '#68452d';
     const c1 = birch ? '#8fc45d' : '#5da34f';
     const c2 = birch ? '#a6d475' : '#73b65b';
     const c3 = birch ? '#7ab650' : '#4e9344';
-    const th = 1.35;
-    P(0, th / 2, 0, 0.25, th, 0.25, trunkCol, seed * 0.1);
-    P(0, th + 0.3, 0, 1.5, 0.7, 1.5, c1, seed * 0.3);
-    P(0.48, th + 0.08, 0.24, 0.78, 0.6, 0.78, c2, seed * 0.5);
-    P(-0.42, th + 0.36, -0.22, 0.86, 0.62, 0.86, c3, seed * 0.6);
-    P(0.05, th + 0.8, 0.06, 1.05, 0.58, 1.05, c2, seed * 0.7);
-    P(-0.06, th + 1.18, -0.03, 0.68, 0.45, 0.68, c1, seed * 0.8);
+    const cHi = birch ? '#d6f2a2' : '#a4e187';
+    const cLo = birch ? '#6c9844' : '#3f7e34';
+    const th = birch ? 1.5 : 1.35;
+    const tw = birch ? 0.2 : 0.25;
+    const k = birch ? 0.84 : 1;
+    // 板根
+    for (let i = 0; i < 4; i++) {
+      const a = seed * 0.5 + i * TAU / 4 + 0.4;
+      P(Math.cos(a) * 0.17, 0.06, Math.sin(a) * 0.17, 0.3, 0.12, 0.11, trunkD, -a, 0, 0.18);
+    }
+    // 树干三段 + 树皮纹
+    P(0, th * 0.25, 0, tw * 1.28, th * 0.5, tw * 1.28, trunkCol, seed * 0.1);
+    P(0.01, th * 0.62, -0.01, tw * 1.08, th * 0.36, tw * 1.08, trunkCol, seed * 0.2);
+    P(-0.01, th * 0.9, 0.01, tw * 0.9, th * 0.24, tw * 0.9, trunkCol, seed * 0.3);
+    P(tw * 0.66, th * 0.3, 0.03, 0.02, th * 0.22, 0.07, trunkD);
+    P(-tw * 0.57, th * 0.62, -0.03, 0.02, th * 0.2, 0.06, trunkD);
+    P(0.03, th * 0.5, -tw * 0.63, 0.07, th * 0.18, 0.02, trunkD);
+    if (birch) {
+      P(0, th * 0.42, tw * 0.56, tw * 0.9, 0.05, 0.02, '#3a342c');
+      P(0, th * 0.7, -tw * 0.56, tw * 0.8, 0.04, 0.02, '#3a342c');
+      P(tw * 0.56, th * 0.82, 0, 0.02, 0.05, tw * 0.8, '#3a342c');
+    }
+    // 枝杈
+    P(0.2, th * 0.95, 0.05, 0.34, 0.09, 0.09, trunkCol, 0.2, 0, 0.5);
+    P(-0.19, th * 0.86, -0.1, 0.3, 0.09, 0.09, trunkCol, 0.5, 0, -0.5);
+    // 树冠主体
+    P(0, th + 0.3, 0, 1.5 * k, 0.7, 1.5 * k, c1, seed * 0.3);
+    P(0.48 * k, th + 0.08, 0.24 * k, 0.78 * k, 0.6, 0.78 * k, c2, seed * 0.5);
+    P(-0.42 * k, th + 0.36, -0.22 * k, 0.86 * k, 0.62, 0.86 * k, c3, seed * 0.6);
+    P(0.05, th + 0.8, 0.06, 1.05 * k, 0.58, 1.05 * k, c2, seed * 0.7);
+    P(-0.06, th + 1.18, -0.03, 0.68 * k, 0.45, 0.68 * k, c1, seed * 0.8);
+    // 外圈叶团
+    P(0.62 * k, th + 0.6, -0.4 * k, 0.5, 0.42, 0.5, c3, seed * 0.9 + 0.3);
+    P(-0.66 * k, th + 0.7, 0.36 * k, 0.52, 0.4, 0.52, c2, seed + 0.5);
+    P(0.2 * k, th + 0.5, -0.7 * k, 0.46, 0.38, 0.46, c1, seed + 0.2);
+    P(-0.25 * k, th + 0.55, 0.7 * k, 0.48, 0.4, 0.48, c3, seed + 0.7);
+    P(0.32 * k, th + 1.02, 0.34 * k, 0.42, 0.3, 0.42, c1, seed + 0.4);
+    // 顶部受光面与底部暗面
+    P(0.05, th + 1.1, 0.06, 0.5 * k, 0.04, 0.5 * k, cHi, seed * 0.7);
+    P(-0.42 * k, th + 0.685, -0.22 * k, 0.56 * k, 0.04, 0.56 * k, cHi, seed * 0.6);
+    P(0.48 * k, th + 0.395, 0.24 * k, 0.46 * k, 0.04, 0.46 * k, cHi, seed * 0.5);
+    P(-0.06, th + 1.415, -0.03, 0.36 * k, 0.03, 0.36 * k, cHi, seed * 0.8);
+    P(0, th - 0.03, 0, 1.26 * k, 0.08, 1.26 * k, cLo, seed * 0.3);
+    // 零星叶片
+    for (let i = 0; i < 6; i++) {
+      const a = seed * 3 + i * 1.9, r = (0.55 + H(i) * 0.25) * k, y = th + 0.2 + H(i + 9) * 0.9;
+      P(Math.cos(a) * r, y, Math.sin(a) * r, 0.12, 0.1, 0.12, i % 2 ? cHi : c2, a);
+    }
     return;
   }
   if (o.kind === 'rock') {
     P(-0.08, 0.25, 0, 0.85, 0.5, 0.8, '#8f9aa2', seed * 0.15);
     P(0.12, 0.55, -0.06, 0.55, 0.48, 0.55, '#9ca7ad', seed * 0.2, 0, 0.06);
     P(-0.35, 0.22, 0.22, 0.45, 0.35, 0.4, '#78848c', seed * 0.3);
+    if (hi) {
+      P(0.3, 0.16, 0.3, 0.3, 0.24, 0.28, '#828d94', seed * 0.5);
+      P(-0.1, 0.79, 0.02, 0.34, 0.06, 0.3, '#aab3b8', seed * 0.2);
+      P(0.42, 0.07, -0.3, 0.2, 0.14, 0.18, '#6c777e', seed * 0.7);
+      P(-0.5, 0.06, -0.28, 0.16, 0.12, 0.14, '#737e86', seed * 0.9);
+      P(0.05, 0.3, 0.405, 0.3, 0.035, 0.02, '#5f6970', seed * 0.4);
+      P(-0.3, 0.44, 0.31, 0.2, 0.035, 0.02, '#5f6970', seed * 0.6, 0, 0.3);
+      P(-0.22, 0.515, 0.12, 0.24, 0.035, 0.22, '#6f9a5a', seed * 0.4);
+      P(0.2, 0.33, 0.16, 0.14, 0.03, 0.12, '#7fae62', seed * 0.8);
+    }
     return;
   }
   if (o.kind === 'iron') {
@@ -10256,6 +10536,17 @@ function r3ObjectBoxes(t, wx, top, wz, out) {
     P(-0.22, 0.42, 0.27, 0.2, 0.15, 0.13, '#d9aa55', seed);
     P(0.25, 0.55, 0.19, 0.16, 0.14, 0.12, '#8cd3e8', seed);
     P(0.1, 0.3, -0.28, 0.18, 0.13, 0.12, '#d9aa55', seed);
+    if (hi) {
+      P(-0.38, 0.2, 0.2, 0.42, 0.32, 0.4, '#5f6b73', seed * 0.3);
+      P(0.34, 0.15, 0.3, 0.28, 0.22, 0.26, '#68757c', seed * 0.5);
+      P(-0.1, 0.81, 0, 0.3, 0.05, 0.28, '#9aa6ac', seed * 0.2);
+      P(-0.3, 0.5, -0.3, 0.13, 0.22, 0.13, '#8cd3e8', seed, 0, 0.3);
+      P(0.36, 0.36, -0.2, 0.12, 0.12, 0.1, '#c98f4a', seed);
+      P(0.02, 0.62, 0.31, 0.1, 0.1, 0.08, '#bfe9f5', seed);
+      P(-0.05, 0.86, -0.05, 0.1, 0.08, 0.1, '#d9aa55', seed, 0, 0.2);
+      P(-0.46, 0.3, 0.05, 0.1, 0.14, 0.12, '#c98f4a', seed, 0, -0.3);
+      P(0.44, 0.1, -0.36, 0.16, 0.1, 0.14, '#566269', seed * 0.7);
+    }
     return;
   }
   if (o.kind === 'bush') {
@@ -10263,28 +10554,78 @@ function r3ObjectBoxes(t, wx, top, wz, out) {
     P(0.2, 0.36, -0.06, 0.62, 0.46, 0.64, '#64aa55', seed * 0.5);
     P(0.04, 0.52, 0.06, 0.5, 0.34, 0.5, '#7ab966', seed * 0.7);
     const berries = [[-0.22, 0.27, 0.36], [0.19, 0.28, 0.35], [0.06, 0.45, 0.26], [-0.06, 0.39, -0.32], [0.28, 0.35, 0.06], [-0.27, 0.42, -0.06]];
+    if (hi) {
+      P(-0.36, 0.2, -0.3, 0.4, 0.36, 0.4, '#3f7e3f', seed * 0.9);
+      P(0.38, 0.2, 0.26, 0.36, 0.32, 0.36, '#589c4e', seed * 1.1);
+      P(-0.1, 0.36, 0.36, 0.36, 0.3, 0.3, '#6fb35c', seed * 1.3);
+      P(0.02, 0.71, 0.02, 0.26, 0.06, 0.26, '#8fcb78', seed * 0.7);
+      P(0, 0.06, 0, 0.14, 0.12, 0.14, '#5b3f2a', seed);
+      berries.push([-0.38, 0.3, 0.1], [0.36, 0.3, -0.2], [0.14, 0.56, -0.16], [-0.16, 0.5, 0.3]);
+    }
     for (const b of berries) P(b[0], b[1], b[2], 0.14, 0.14, 0.14, '#f15874', seed);
+    if (hi) {
+      for (const b of berries) P(b[0] - 0.03, b[1] + 0.05, b[2] + 0.03, 0.05, 0.05, 0.05, '#ffd0da', seed);
+    }
     return;
   }
   if (o.kind === 'herb') {
     const cols = ['#4d9450', '#60aa5d', '#448a48'];
-    for (let i = 0; i < 3; i++) {
-      const a = seed + i * 2.1;
-      const ox = Math.cos(a) * 0.14, oz = Math.sin(a) * 0.14;
-      P(ox, 0.23, oz, 0.07, 0.46, 0.07, cols[i], 0, 0.06, (i - 1) * 0.12);
-      P(ox + (i - 1) * 0.05, 0.52 + i * 0.04, oz, 0.19, 0.17, 0.19, i === 1 ? '#ffe77f' : '#f3cf64', a);
+    if (!hi) {
+      for (let i = 0; i < 3; i++) {
+        const a = seed + i * 2.1;
+        const ox = Math.cos(a) * 0.14, oz = Math.sin(a) * 0.14;
+        P(ox, 0.23, oz, 0.07, 0.46, 0.07, cols[i], 0, 0.06, (i - 1) * 0.12);
+        P(ox + (i - 1) * 0.05, 0.52 + i * 0.04, oz, 0.19, 0.17, 0.19, i === 1 ? '#ffe77f' : '#f3cf64', a);
+      }
+      P(0, 0.67, 0, 0.16, 0.15, 0.16, '#fff0a0', seed);
+      return;
     }
-    P(0, 0.67, 0, 0.16, 0.15, 0.16, '#fff0a0', seed);
+    for (let i = 0; i < 5; i++) {
+      const a = seed + i * TAU / 5;
+      const c = Math.cos(a), s = Math.sin(a);
+      const tilt = 0.16 + (i % 2) * 0.06;
+      P(c * 0.1, 0.22, s * 0.1, 0.06, 0.44, 0.06, cols[i % 3], -a, 0, -tilt);
+      P(c * 0.2, 0.26 + (i % 2) * 0.07, s * 0.2, 0.2, 0.045, 0.1, '#6fbe56', -a, 0, i % 2 ? 0.35 : -0.35);
+      P(c * 0.18, 0.48 + (i % 2) * 0.06, s * 0.18, 0.13, 0.13, 0.13, i % 2 ? '#fff0a0' : '#f3cf64', a);
+    }
+    P(0, 0.6, 0, 0.16, 0.16, 0.16, '#fff7c2', seed);
+    P(0, 0.05, 0, 0.22, 0.08, 0.22, '#3f8b3b', seed);
     return;
   }
   if (o.kind === 'chest') {
-    P(0, 0.18, 0, 0.8, 0.36, 0.55, '#765231', 0.0);
+    if (!hi) {
+      P(0, 0.18, 0, 0.8, 0.36, 0.55, '#765231', 0.0);
+      if (o.opened) {
+        P(0, 0.52, -0.2, 0.8, 0.15, 0.5, '#9b6d3f', 0, -0.85);
+        P(0, 0.32, 0.06, 0.58, 0.05, 0.34, '#ffd166', 0);
+      } else {
+        P(0, 0.44, 0, 0.84, 0.18, 0.6, '#a47443');
+        P(0, 0.35, 0.3, 0.16, 0.22, 0.07, '#ffd166');
+      }
+      return;
+    }
+    P(-0.3, 0.04, 0, 0.12, 0.08, 0.5, '#4e3822');
+    P(0.3, 0.04, 0, 0.12, 0.08, 0.5, '#4e3822');
+    P(0, 0.24, 0, 0.8, 0.34, 0.55, '#765231');
+    P(0, 0.2, 0.278, 0.76, 0.02, 0.01, '#5c3b24');
+    P(0, 0.3, 0.278, 0.76, 0.02, 0.01, '#5c3b24');
+    P(-0.3, 0.24, 0, 0.07, 0.36, 0.57, '#c9a24a');
+    P(0.3, 0.24, 0, 0.07, 0.36, 0.57, '#c9a24a');
     if (o.opened) {
-      P(0, 0.52, -0.2, 0.8, 0.15, 0.5, '#9b6d3f', 0, -0.85);
-      P(0, 0.32, 0.06, 0.58, 0.05, 0.34, '#ffd166', 0);
+      P(0, 0.415, 0, 0.68, 0.02, 0.44, '#241a12');
+      P(0, 0.45, 0.02, 0.5, 0.06, 0.3, '#ffd166');
+      P(-0.12, 0.5, 0.05, 0.16, 0.06, 0.14, '#ffe08a');
+      P(0.14, 0.52, -0.04, 0.1, 0.08, 0.1, '#7ce4bd');
+      P(0, 0.62, -0.27, 0.84, 0.16, 0.56, '#9b6d3f', 0, -0.95);
+      P(-0.3, 0.62, -0.27, 0.07, 0.18, 0.58, '#c9a24a', 0, -0.95);
+      P(0.3, 0.62, -0.27, 0.07, 0.18, 0.58, '#c9a24a', 0, -0.95);
     } else {
-      P(0, 0.44, 0, 0.84, 0.18, 0.6, '#a47443');
-      P(0, 0.35, 0.3, 0.16, 0.22, 0.07, '#ffd166');
+      P(0, 0.5, 0, 0.84, 0.18, 0.6, '#a47443');
+      P(0, 0.6, 0, 0.76, 0.05, 0.5, '#b5834e');
+      P(-0.3, 0.5, 0, 0.07, 0.2, 0.62, '#c9a24a');
+      P(0.3, 0.5, 0, 0.07, 0.2, 0.62, '#c9a24a');
+      P(0, 0.4, 0.3, 0.16, 0.2, 0.06, '#ffd166');
+      P(0, 0.37, 0.335, 0.05, 0.08, 0.02, '#7a5a1e');
     }
     return;
   }
@@ -10293,6 +10634,21 @@ function r3ObjectBoxes(t, wx, top, wz, out) {
     P(0, 0.9, 0, 0.48, 1.34, 0.48, '#9aa6ad', seed * 0.14);
     P(0, 1.65, 0, 0.68, 0.18, 0.68, '#b0bbc0', seed);
     P(-0.2, 0.6, 0.23, 0.16, 0.34, 0.08, '#619e5d', 0, 0, 0.2);
+    if (hi) {
+      P(0, 0.08, 0, 0.88, 0.16, 0.88, '#737e86', seed * 0.1);
+      P(0, 0.6, 0, 0.5, 0.62, 0.5, '#9aa6ad', seed * 0.14);
+      P(0, 0.94, 0, 0.46, 0.06, 0.46, '#7d8990', seed * 0.14);
+      P(0, 1.25, 0, 0.48, 0.56, 0.48, '#a3afb5', seed * 0.16);
+      P(0, 1.56, 0, 0.58, 0.08, 0.58, '#8b979e', seed);
+      P(0, 1.77, 0, 0.56, 0.06, 0.56, '#bfc7cb', seed);
+      P(0, 0.95, 0.245, 0.05, 1.1, 0.02, '#7d8990', seed * 0.14);
+      P(0, 0.95, -0.245, 0.05, 1.1, 0.02, '#7d8990', seed * 0.14);
+      P(0.245, 0.95, 0, 0.02, 1.1, 0.05, '#7d8990', seed * 0.14);
+      P(-0.245, 0.95, 0, 0.02, 1.1, 0.05, '#7d8990', seed * 0.14);
+      P(0.18, 0.3, 0.3, 0.2, 0.1, 0.1, '#6fae62', seed * 0.5);
+      P(0.42, 0.1, 0.32, 0.3, 0.2, 0.24, '#87939a', 0.6, 0, 0.25);
+      P(0.2, 0.9, 0.25, 0.2, 0.03, 0.02, '#5f6970', seed, 0, 0.4);
+    }
     return;
   }
   if (o.kind === 'wreck') {
@@ -10301,13 +10657,45 @@ function r3ObjectBoxes(t, wx, top, wz, out) {
     P(-0.32, 0.3, -0.26, 0.8, 0.22, 0.3, '#5b3e28', seed * 0.4);
     P(0.35, 1.0, -0.12, 0.13, 1.55, 0.13, '#68472d', seed * 0.2);
     P(0.68, 1.32, -0.12, 0.55, 0.42, 0.05, '#c7b58b', seed * 0.2);
+    if (hi) {
+      P(0, 0.08, 0, 1.5, 0.14, 0.3, '#5b3e28', seed * 0.2);
+      P(0, 0.26, 0.25, 1.42, 0.2, 0.1, '#6b4a30', seed * 0.2, 0.12);
+      P(0, 0.26, -0.25, 1.42, 0.2, 0.1, '#64452c', seed * 0.2, -0.12);
+      P(0.3, 0.42, 0.3, 1.0, 0.18, 0.28, '#88603c', seed * 0.3, 0.1);
+      P(-0.4, 0.34, -0.26, 0.7, 0.18, 0.24, '#5b3e28', seed * 0.4, -0.1);
+      P(-0.5, 0.46, 0, 0.08, 0.34, 0.6, '#4b3321', seed * 0.2);
+      P(-0.1, 0.46, 0, 0.08, 0.34, 0.6, '#4b3321', seed * 0.2);
+      P(0.3, 0.46, 0, 0.08, 0.34, 0.6, '#4b3321', seed * 0.2);
+      P(0.05, 0.43, 0, 0.5, 0.05, 0.5, '#a27348', seed * 0.2);
+      P(0.42, 1.5, -0.12, 0.11, 0.5, 0.11, '#6e4a2e', seed * 0.2, 0, -0.12);
+      P(0.35, 1.56, -0.12, 0.6, 0.06, 0.06, '#5b3e28', seed * 0.2);
+      P(0.66, 0.98, -0.1, 0.32, 0.26, 0.04, '#b8a67e', seed * 0.2, 0, 0.15);
+      P(-0.5, 0.52, 0.12, 0.24, 0.24, 0.24, '#7a5535', 0.4);
+      P(-0.5, 0.65, 0.12, 0.26, 0.03, 0.26, '#4b3321', 0.4);
+      P(0.66, 0.14, 0.3, 0.06, 0.26, 0.06, '#4f8a5b', 0, 0, 0.3);
+      P(-0.7, 0.12, 0.2, 0.06, 0.22, 0.06, '#5d8a5b', 0, 0, -0.25);
+    }
     return;
   }
   if (o.kind === 'wall') {
-    P(0, 0.42, 0.02, 0.98, 0.78, 0.26, '#9a6c42');
+    P(0, 0.42, 0.02, 0.98, 0.78, 0.2, '#8a5f3a');
     P(0, 0.9, 0.02, 1.04, 0.16, 0.34, '#bb894f');
     P(-0.42, 0.55, 0.02, 0.14, 1.05, 0.36, '#6f4a2d');
     P(0.42, 0.55, 0.02, 0.14, 1.05, 0.36, '#6f4a2d');
+    if (hi) {
+      // 竖向木板略微凸出墙面，叠出木墙的拼板纹理
+      for (let i = 0; i < 4; i++) P(-0.27 + i * 0.18, 0.45, 0.02, 0.165, 0.84, 0.27, i % 2 ? '#9a6c42' : '#a37449');
+      P(0, 0.9, 0.02, 0.8, 0.12, 0.28, '#bb894f');
+      P(0, 0.45, 0.165, 0.05, 0.82, 0.03, '#7e5533', 0, 0, 0.75);
+      P(-0.3, 0.72, 0.16, 0.04, 0.04, 0.02, '#f5d597');
+      P(0.3, 0.72, 0.16, 0.04, 0.04, 0.02, '#f5d597');
+      P(-0.3, 0.2, 0.16, 0.04, 0.04, 0.02, '#f5d597');
+      P(0.3, 0.2, 0.16, 0.04, 0.04, 0.02, '#f5d597');
+      P(-0.44, 1.15, 0.02, 0.18, 0.06, 0.38, '#8a5f3a');
+      P(0.44, 1.15, 0.02, 0.18, 0.06, 0.38, '#8a5f3a');
+      P(-0.3, 0.04, 0.2, 0.16, 0.08, 0.12, '#8f9aa2', 0.3);
+      P(0.26, 0.04, -0.16, 0.14, 0.08, 0.12, '#8f9aa2', 0.8);
+    }
     return;
   }
   // campfire 由动态火焰组绘制；其它未知类型忽略
@@ -10317,6 +10705,7 @@ function r3ChunkSig(cx, cz) {
   let h = 2166136261;
   const S = world.size;
   const x0 = cx * R3_CHUNK, y0 = cz * R3_CHUNK;
+  const now = timeState.played;
   for (let ty = y0; ty < Math.min(y0 + R3_CHUNK, S); ty++) {
     for (let tx = x0; tx < Math.min(x0 + R3_CHUNK, S); tx++) {
       const t = tilesCached(tx, ty);
@@ -10328,6 +10717,7 @@ function r3ChunkSig(cx, cz) {
         const v = ((o.variant || '').charCodeAt(0) || 0) * 131;
         let n = (tx * 73856093) ^ (ty * 19349663) ^ (kc * 83492791) ^ v ^ ((o.opened ? 1 : 0) * 97) ^ (Math.max(0, Math.ceil(o.hp || 0)) * 7919);
         h = Math.imul(h ^ n, 16777619);
+        if (o.shakeUntil && o.shakeUntil > now) r3SigShaking = true;
       }
     }
   }
@@ -10339,10 +10729,12 @@ function tilesCached(x, y) {
 }
 
 function r3BuildChunk(cx, cz) {
-  // 地形（静态）与道具（可随采集 / 再生变化）分成两个子组：
+  // 地形（静态，含地表装饰与斑点）与道具（可随采集 / 再生变化）分成两个子组：
   // 资源变化时只重建道具 InstancedMesh，地形网格不重建，避免低配机卡顿。
+  r3EnsureMats();
   const group = new THREE.Group();
-  const body = [], caps = [];
+  const boxes = [], specks = [];
+  const low = r3Detail !== 'high';
   const S = world.size, half = r3Half();
   const x0 = cx * R3_CHUNK, y0 = cz * R3_CHUNK;
   for (let ty = y0; ty < Math.min(y0 + R3_CHUNK, S); ty++) {
@@ -10353,19 +10745,26 @@ function r3BuildChunk(cx, cz) {
       const side = (GROUND_SIDE[t.ground] || GROUND_SIDE.grass);
       const topPal = (GROUND_TOP[t.ground] || GROUND_TOP.grass);
       const sideH = Math.max(0.06, top - 0.08);
-      body.push({ x: wx, y: sideH / 2, z: wz, sx: 1, sy: sideH, sz: 1, color: side.left || '#76503a', tile: t });
-      caps.push({ x: wx, y: top - 0.04, z: wz, sx: 1.005, sy: 0.08, sz: 1.005, color: topPal[t.tone % topPal.length] || topPal[0], tile: t });
+      boxes.push({ x: wx, y: sideH / 2, z: wz, sx: 1, sy: sideH, sz: 1, color: side.left || '#76503a', tile: t });
+      boxes.push({ x: wx, y: top - 0.04, z: wz, sx: 1.005, sy: 0.08, sz: 1.005, color: topPal[t.tone % topPal.length] || topPal[0], tile: t });
+      r3DecorBoxes(t, wx, top, wz, boxes, low);
+      if (!low && t.spots && t.spots.length) {
+        const pal = GROUND_SPECKS[t.ground] || GROUND_SPECKS.grass;
+        const n = Math.min(2, t.spots.length);
+        for (let i = 0; i < n; i++) {
+          const s = t.spots[i];
+          specks.push({ x: wx + (s.dx / 44) * 0.42, y: top + 0.006, z: wz + (s.dy / 18) * 0.42, s: 0.05 + (s.s - 0.8) * 0.04, color: s.c || pal[0], ry: (s.dx + s.dy) * 0.1 });
+        }
+      }
     }
   }
+  const flags = new Uint8Array(boxes.length);
+  for (let i = 0; i < boxes.length; i++) flags[i] = boxes[i].decor ? 1 : 0;
   const terrain = new THREE.Group();
-  if (body.length) {
-    const m = r3MakeInstanced(body, r3TerrainMat, false, true);
-    if (m) { m.userData.terrain = true; terrain.add(m); }
-  }
-  if (caps.length) {
-    const m = r3MakeInstanced(caps, r3TerrainMat, false, true);
-    if (m) { m.userData.terrain = true; terrain.add(m); }
-  }
+  const tm = r3MakeInstanced(boxes, r3UnitBox, r3TerrainMat, false, true, flags);
+  if (tm) { tm.userData.terrain = true; terrain.add(tm); }
+  const sm = r3MakeSpeckles(specks);
+  if (sm) terrain.add(sm);
   group.add(terrain);
   const propGroup = new THREE.Group();
   group.add(propGroup);
@@ -10383,6 +10782,7 @@ function r3RebuildChunkProps(ch, cx, cz) {
     r3DisposeInstanced(ch.propMesh);
     ch.propMesh = null;
   }
+  r3EnsureMats();
   const props = [];
   const S = world.size, half = r3Half();
   const x0 = cx * R3_CHUNK, y0 = cz * R3_CHUNK;
@@ -10394,7 +10794,7 @@ function r3RebuildChunkProps(ch, cx, cz) {
     }
   }
   if (props.length) {
-    const m = r3MakeInstanced(props, r3PropMat, true, true);
+    const m = r3MakeInstanced(props, r3UnitBoxGrad, r3PropMat, true, true, null);
     if (m) {
       m.userData.props = true;
       ch.propGroup.add(m);
@@ -10403,35 +10803,56 @@ function r3RebuildChunkProps(ch, cx, cz) {
   }
 }
 
+function r3DropChunk(ch) {
+  r3ChunkRoot.remove(ch.group);
+  r3DisposeInstanced(ch.propMesh);
+  ch.terrain.traverse((o) => { if (o.isInstancedMesh) r3DisposeInstanced(o); });
+}
+
+// 被采集时物件抖动（对应 2D 版的 shakeUntil），只在有物件抖动的那一帧更新实例矩阵
+function r3ApplyShake() {
+  const now = timeState.played;
+  for (const ch of r3Chunks.values()) {
+    const m = ch.propMesh;
+    if (!m) continue;
+    const tiles = m.userData.tiles, baseX = m.userData.baseX, arr = m.instanceMatrix.array;
+    let dirty = false;
+    for (let i = 0; i < m.count; i++) {
+      const t = tiles[i];
+      const o = t ? t.obj : null;
+      if (!o) continue;
+      const on = !!o.shakeUntil && o.shakeUntil > now;
+      const x = baseX[i] + (on ? Math.sin(now * 80 + o.seed) * 0.035 : 0);
+      if (arr[i * 16 + 12] !== x) { arr[i * 16 + 12] = x; dirty = true; }
+    }
+    if (dirty) m.instanceMatrix.needsUpdate = true;
+  }
+}
+
 function r3SyncChunks() {
   if (!world) return;
-  if (r3WorldRef !== world) {
-    for (const ch of r3Chunks.values()) {
-      r3ChunkRoot.remove(ch.group);
-      r3DisposeInstanced(ch.propMesh);
-      ch.terrain.traverse((o) => { if (o.isInstancedMesh) r3DisposeInstanced(o); });
-    }
+  const wantDetail = qualityMode === 'low' ? 'low' : 'high';
+  if (r3WorldRef !== world || wantDetail !== r3Detail) {
+    // 世界切换或画质切换：整块重建（流畅画质使用简化模型）
+    for (const ch of r3Chunks.values()) r3DropChunk(ch);
     r3Chunks.clear();
-    r3WorldRef = world;
-    r3WorldSerial++;
-    r3FireSig = null; // 强制新世界重建营火模型（旧世界的火不能残留）
-    r3FocusInit = false;
-    R3D.warmupUntil = performance.now() + 2200;
-    resetPerfMonitor();
-    if (!r3TerrainMat) {
-      r3TerrainMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
-      r3PropMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
+    if (r3WorldRef !== world) {
+      r3WorldRef = world;
+      r3WorldSerial++;
+      r3FireSig = null; // 强制新世界重建营火模型（旧世界的火不能残留）
+      r3FocusInit = false;
+      R3D.warmupUntil = performance.now() + 2200;
+      resetPerfMonitor();
     }
+    r3Detail = wantDetail;
   }
-  if (!r3TerrainMat) {
-    r3TerrainMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
-    r3PropMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
-  }
+  r3EnsureMats();
   const focusX = state === 'menu' ? world.spawn.x + 0.5 : (player ? player.x : world.spawn.x + 0.5);
   const focusY = state === 'menu' ? world.spawn.y + 0.5 : (player ? player.y : world.spawn.y + 0.5);
   const pcx = Math.floor(focusX / R3_CHUNK), pcy = Math.floor(focusY / R3_CHUNK);
   const maxCx = Math.ceil(world.size / R3_CHUNK);
   const wanted = new Set();
+  r3SigShaking = false;
   for (let dz = -2; dz <= 2; dz++) {
     for (let dx = -2; dx <= 2; dx++) {
       const cx = pcx + dx, cy = pcy + dz;
@@ -10456,12 +10877,11 @@ function r3SyncChunks() {
   }
   for (const [key, ch] of r3Chunks) {
     if (!wanted.has(key)) {
-      r3ChunkRoot.remove(ch.group);
-      r3DisposeInstanced(ch.propMesh);
-      ch.terrain.traverse((o) => { if (o.isInstancedMesh) r3DisposeInstanced(o); });
+      r3DropChunk(ch);
       r3Chunks.delete(key);
     }
   }
+  if (r3SigShaking || r3ShakeDirty) { r3ApplyShake(); r3ShakeDirty = r3SigShaking; }
 }
 
 // ------------------------------- 玩家模型 -------------------------------
@@ -10470,22 +10890,116 @@ function r3CreatePlayerModel() {
   if (r3Player) return;
   const g = new THREE.Group();
   r3AddDisc(g, 0.42);
-  const legL = r3AddBox(g, 0.27, 0.62, 0.3, '#315b79', -0.18, 0.42, 0);
-  const legR = r3AddBox(g, 0.27, 0.62, 0.3, '#315b79', 0.18, 0.42, 0);
-  r3AddBox(g, 0.62, 0.68, 0.34, '#d9793d', 0, 1.05, 0);
-  const armL = r3AddBox(g, 0.2, 0.58, 0.24, '#e89a5c', -0.42, 1.03, 0);
-  const armR = r3AddBox(g, 0.2, 0.58, 0.24, '#e89a5c', 0.42, 1.03, 0);
-  r3AddBox(g, 0.52, 0.5, 0.46, '#f0c08f', 0, 1.62, 0);
-  r3AddBox(g, 0.07, 0.09, 0.035, '#2b2119', -0.12, 1.67, 0.235);
-  r3AddBox(g, 0.07, 0.09, 0.035, '#2b2119', 0.12, 1.67, 0.235);
-  r3AddBox(g, 0.74, 0.09, 0.74, '#e6c267', 0, 1.91, 0);
-  r3AddBox(g, 0.44, 0.24, 0.44, '#d9b457', 0, 2.05, 0);
-  r3AddBox(g, 0.29, 0.1, 0.04, '#f7df9f', 0, 1.97, 0.225);
-  r3AddBox(g, 0.4, 0.28, 0.18, '#7c5638', 0, 1.16, -0.27);
+  const B = (w, h, d, color, x, y, z, ry, rx, rz) => [w, h, d, color, x, y, z, ry || 0, rx || 0, rz || 0];
+  // 躯干、头部、草帽、背包（与 2D 版的配色和部件一一对应）
+  const body = [
+    B(0.62, 0.68, 0.34, '#e3774d', 0, 1.05, 0),
+    B(0.64, 0.1, 0.36, '#5b3a2a', 0, 0.76, 0),
+    B(0.14, 0.12, 0.03, '#ffd166', 0, 0.76, 0.185),
+    B(0.16, 0.34, 0.02, '#f6a57a', -0.18, 1.12, 0.175),
+    B(0.16, 0.14, 0.02, '#c9623b', 0.16, 1.2, 0.175),
+    B(0.06, 0.5, 0.02, '#3f5d4a', -0.2, 1.08, 0.18),
+    B(0.06, 0.5, 0.02, '#3f5d4a', 0.2, 1.08, 0.18),
+    B(0.22, 0.08, 0.22, '#f0c08f', 0, 1.41, 0),
+    B(0.4, 0.44, 0.18, '#3f5d4a', 0, 1.1, -0.27),
+    B(0.42, 0.12, 0.2, '#4c6f58', 0, 1.3, -0.27),
+    B(0.46, 0.14, 0.16, '#c9b48a', 0, 1.46, -0.27),
+    B(0.08, 0.1, 0.03, '#ffd166', 0, 1.24, -0.365),
+    B(0.52, 0.5, 0.46, '#f0c08f', 0, 1.62, 0),
+    B(0.54, 0.3, 0.1, '#3a2a23', 0, 1.74, -0.2),
+    B(0.06, 0.26, 0.4, '#3a2a23', -0.26, 1.72, -0.02),
+    B(0.06, 0.26, 0.4, '#3a2a23', 0.26, 1.72, -0.02),
+    B(0.5, 0.08, 0.04, '#3a2a23', 0, 1.8, 0.22),
+    B(0.07, 0.09, 0.035, '#2b2119', -0.12, 1.67, 0.235),
+    B(0.07, 0.09, 0.035, '#2b2119', 0.12, 1.67, 0.235),
+    B(0.025, 0.03, 0.012, '#ffffff', -0.105, 1.69, 0.255),
+    B(0.025, 0.03, 0.012, '#ffffff', 0.135, 1.69, 0.255),
+    B(0.16, 0.03, 0.02, '#a35a44', 0, 1.52, 0.235),
+    B(0.07, 0.04, 0.02, '#f0a58c', -0.19, 1.58, 0.232),
+    B(0.07, 0.04, 0.02, '#f0a58c', 0.19, 1.58, 0.232),
+    B(0.74, 0.09, 0.74, '#e6c267', 0, 1.91, 0),
+    B(0.8, 0.04, 0.8, '#d9b457', 0, 1.885, 0),
+    B(0.46, 0.06, 0.46, '#b57a3d', 0, 1.97, 0),
+    B(0.44, 0.24, 0.44, '#d9b457', 0, 2.05, 0),
+    B(0.38, 0.04, 0.38, '#e6c267', 0, 2.19, 0),
+    B(0.29, 0.1, 0.04, '#f7df9f', 0, 1.97, 0.225),
+  ];
+  g.add(r3Merged(body, false, 'player-body'));
+  const limb = (x, y, parts, key) => {
+    const p = r3AddPivot(g, x, y, 0);
+    p.add(r3Merged(parts, false, key));
+    return p;
+  };
+  const leg = (sx) => [
+    B(0.27, 0.5, 0.3, '#315b79', 0, -0.25, 0),
+    B(0.29, 0.06, 0.32, '#27485f', 0, -0.48, 0),
+    B(0.29, 0.14, 0.36, '#253847', 0, -0.61, 0.03),
+    B(0.3, 0.04, 0.38, '#1b2833', 0, -0.69, 0.03),
+  ];
+  const arm = [
+    B(0.24, 0.1, 0.28, '#d9793d', 0, -0.03, 0),
+    B(0.2, 0.4, 0.24, '#e89a5c', 0, -0.2, 0),
+    B(0.22, 0.06, 0.26, '#d9793d', 0, -0.42, 0),
+    B(0.18, 0.14, 0.2, '#f0c08f', 0, -0.52, 0),
+  ];
+  const legL = limb(-0.18, 0.72, leg(-1), 'player-leg');
+  const legR = limb(0.18, 0.72, leg(1), 'player-leg');
+  const armL = limb(-0.42, 1.34, arm, 'player-arm');
+  const armR = limb(0.42, 1.34, arm, 'player-arm');
+  // 手持工具：剑 / 斧 / 镐（铁制与石制各一套），随制作进度自动切换
+  const toolPivot = r3AddPivot(armR, 0, -0.52, 0.05);
+  toolPivot.rotation.x = -1.15;
+  const toolDefs = {
+    sword: [
+      B(0.07, 0.72, 0.02, '#dfe8ea', 0, -0.44, 0),
+      B(0.03, 0.6, 0.03, '#f4fafb', 0, -0.44, 0),
+      B(0.26, 0.05, 0.06, '#a68754', 0, -0.06, 0),
+      B(0.06, 0.16, 0.06, '#5b3a2a', 0, 0.03, 0),
+      B(0.08, 0.06, 0.08, '#ffd166', 0, 0.13, 0),
+    ],
+    swordIron: [
+      B(0.08, 0.78, 0.02, '#eef7fa', 0, -0.47, 0),
+      B(0.03, 0.66, 0.03, '#ffffff', 0, -0.47, 0),
+      B(0.28, 0.05, 0.07, '#c9a24a', 0, -0.06, 0),
+      B(0.06, 0.16, 0.06, '#3a2a23', 0, 0.03, 0),
+      B(0.09, 0.07, 0.09, '#c9a24a', 0, 0.13, 0),
+    ],
+    axe: [
+      B(0.05, 0.62, 0.05, '#8a5b37', 0, -0.24, 0),
+      B(0.06, 0.2, 0.2, '#98a3a8', 0, -0.46, 0.1),
+      B(0.03, 0.24, 0.06, '#dfe8ea', 0, -0.46, 0.21),
+    ],
+    axeIron: [
+      B(0.05, 0.62, 0.05, '#8a5b37', 0, -0.24, 0),
+      B(0.06, 0.22, 0.22, '#c7d6db', 0, -0.46, 0.11),
+      B(0.03, 0.26, 0.07, '#eef7fa', 0, -0.46, 0.23),
+    ],
+    pickaxe: [
+      B(0.05, 0.64, 0.05, '#8a5b37', 0, -0.25, 0),
+      B(0.05, 0.08, 0.3, '#98a3a8', 0, -0.53, 0.12),
+      B(0.05, 0.08, 0.3, '#98a3a8', 0, -0.53, -0.12),
+      B(0.04, 0.05, 0.1, '#dfe8ea', 0, -0.48, 0.3, 0, 0.5, 0),
+      B(0.04, 0.05, 0.1, '#dfe8ea', 0, -0.48, -0.3, 0, -0.5, 0),
+    ],
+    pickaxeIron: [
+      B(0.05, 0.64, 0.05, '#8a5b37', 0, -0.25, 0),
+      B(0.05, 0.08, 0.32, '#c7d6db', 0, -0.53, 0.13),
+      B(0.05, 0.08, 0.32, '#c7d6db', 0, -0.53, -0.13),
+      B(0.04, 0.05, 0.12, '#eef7fa', 0, -0.48, 0.32, 0, 0.5, 0),
+      B(0.04, 0.05, 0.12, '#eef7fa', 0, -0.48, -0.32, 0, -0.5, 0),
+    ],
+  };
+  const toolMeshes = {};
+  for (const k in toolDefs) {
+    const m = r3Merged(toolDefs[k], false, 'player-tool-' + k);
+    m.visible = false;
+    toolPivot.add(m);
+    toolMeshes[k] = m;
+  }
   g.scale.setScalar(0.86);
   r3DynRoot.add(g);
   r3Player = g;
-  r3PlayerParts = { legL, legR, armL, armR };
+  r3PlayerParts = { legL, legR, armL, armR, tools: toolMeshes, toolKey: '' };
 }
 function r3SyncPlayer(t) {
   if (!r3Player || !player) return;
@@ -10504,6 +11018,14 @@ function r3SyncPlayer(t) {
     r3PlayerParts.armR.rotation.x = -1.5 + Math.sin(k * Math.PI) * 2.4;
   } else {
     r3PlayerParts.armR.rotation.x = damp(r3PlayerParts.armR.rotation.x, swing * 0.8, 16, 0.016);
+  }
+  // 手持工具跟随制作进度（与 2D 版 drawPlayer 的 heldTool 规则一致）
+  const held = tools.sword ? 'sword' : tools.axe ? 'axe' : tools.pickaxe ? 'pickaxe' : null;
+  const key = held ? held + (tools.iron ? 'Iron' : '') : '';
+  if (key !== r3PlayerParts.toolKey) {
+    r3PlayerParts.toolKey = key;
+    const tm = r3PlayerParts.tools;
+    for (const k2 in tm) tm[k2].visible = (k2 === key);
   }
   const hs = p.hurtT > 0 ? 1 + Math.sin(p.hurtT * 50) * 0.025 : 1;
   r3Player.scale.set(0.86 * hs, 0.86, 0.86 * hs);
@@ -10665,59 +11187,243 @@ function r3SyncGuideMarker(t) {
 
 // ------------------------------- 敌人模型 -------------------------------
 const r3EnemyModels = new Map();
+const R3_B = (w, h, d, color, x, y, z, ry, rx, rz) => [w, h, d, color, x, y, z, ry || 0, rx || 0, rz || 0];
+
+function r3ShadowParts(elite) {
+  const body = elite ? '#52223c' : '#342447';
+  const bodyLo = elite ? '#3a1629' : '#271a36';
+  const head = elite ? '#6a2a48' : '#3d2b56';
+  const horn = elite ? '#b04a5e' : '#7a4f9c';
+  const eye = elite ? '#ffc25e' : '#ff7fb3';
+  const mouth = elite ? '#e59a66' : '#a465c7';
+  const solid = [], glow = [];
+  // 触须下摆
+  for (let i = -2; i <= 2; i++) {
+    solid.push(R3_B(0.13, 0.3, 0.13, bodyLo, i * 0.16, 0.2, (i % 2 ? 0.06 : -0.05), 0, 0, i * 0.12));
+    solid.push(R3_B(0.09, 0.12, 0.09, bodyLo, i * 0.16 + (i % 2 ? 0.05 : -0.04), 0.06, 0, 0, 0, i * 0.2));
+  }
+  // 身体两层 + 胸腹纹理
+  solid.push(R3_B(0.86, 0.52, 0.68, bodyLo, 0, 0.62, 0));
+  solid.push(R3_B(0.8, 0.46, 0.62, body, 0, 1.08, 0));
+  solid.push(R3_B(0.5, 0.3, 0.04, elite ? '#7a3152' : '#4a3566', 0, 1.02, 0.32));
+  solid.push(R3_B(0.3, 0.06, 0.03, bodyLo, 0, 0.86, 0.345));
+  solid.push(R3_B(0.3, 0.06, 0.03, bodyLo, 0, 0.74, 0.345));
+  // 头部
+  solid.push(R3_B(0.72, 0.58, 0.64, head, 0, 1.55, 0));
+  solid.push(R3_B(0.76, 0.1, 0.68, body, 0, 1.86, 0));
+  solid.push(R3_B(0.6, 0.08, 0.06, body, 0, 1.66, 0.33));
+  // 角
+  solid.push(R3_B(0.16, 0.26, 0.16, horn, -0.25, 1.98, 0, 0, 0, -0.25));
+  solid.push(R3_B(0.16, 0.26, 0.16, horn, 0.25, 1.98, 0, 0, 0, 0.25));
+  solid.push(R3_B(0.1, 0.14, 0.1, horn, -0.32, 2.14, 0, 0, 0, -0.45));
+  solid.push(R3_B(0.1, 0.14, 0.1, horn, 0.32, 2.14, 0, 0, 0, 0.45));
+  if (elite) {
+    solid.push(R3_B(0.12, 0.2, 0.12, horn, 0, 2.06, 0));
+    solid.push(R3_B(0.3, 0.2, 0.3, '#7a3152', -0.5, 1.3, 0, 0, 0, 0.3));
+    solid.push(R3_B(0.3, 0.2, 0.3, '#7a3152', 0.5, 1.3, 0, 0, 0, -0.3));
+  }
+  // 嘴
+  solid.push(R3_B(0.1, 0.08, 0.03, mouth, -0.14, 1.4, 0.33, 0, 0, 0.3));
+  solid.push(R3_B(0.1, 0.08, 0.03, mouth, 0, 1.43, 0.33));
+  solid.push(R3_B(0.1, 0.08, 0.03, mouth, 0.14, 1.4, 0.33, 0, 0, -0.3));
+  // 发光的眼睛
+  glow.push(R3_B(0.16, 0.1, 0.04, eye, -0.17, 1.58, 0.335));
+  glow.push(R3_B(0.16, 0.1, 0.04, eye, 0.17, 1.58, 0.335));
+  glow.push(R3_B(0.05, 0.04, 0.02, '#ffffff', -0.14, 1.6, 0.36));
+  glow.push(R3_B(0.05, 0.04, 0.02, '#ffffff', 0.2, 1.6, 0.36));
+  return { solid, glow };
+}
+function r3ShadowArm(elite) {
+  const w = elite ? 0.28 : 0.23;
+  const c = elite ? '#52223c' : '#342447';
+  return [
+    R3_B(w + 0.04, 0.14, w + 0.04, elite ? '#7a3152' : '#4a3566', 0, -0.02, 0),
+    R3_B(w, 0.4, w, c, 0, -0.26, 0),
+    R3_B(w - 0.04, 0.16, w - 0.02, elite ? '#6a2a48' : '#3d2b56', 0, -0.5, 0.02),
+    R3_B(0.06, 0.14, 0.06, elite ? '#ffc25e' : '#ff7fb3', 0, -0.62, 0.06),
+    R3_B(0.06, 0.12, 0.06, elite ? '#ffc25e' : '#ff7fb3', -0.06, -0.6, 0.02),
+    R3_B(0.06, 0.12, 0.06, elite ? '#ffc25e' : '#ff7fb3', 0.06, -0.6, 0.02),
+  ];
+}
+
+function r3GuardParts() {
+  const c = '#7d8a91', cd = '#5f6c73', cl = '#9ca8ad', ck = '#4a555b';
+  const solid = [], glow = [];
+  // 腿与脚
+  solid.push(R3_B(0.48, 0.6, 0.52, cd, -0.35, 0.38, 0));
+  solid.push(R3_B(0.48, 0.6, 0.52, cd, 0.35, 0.38, 0));
+  solid.push(R3_B(0.54, 0.12, 0.62, ck, -0.35, 0.06, 0.04));
+  solid.push(R3_B(0.54, 0.12, 0.62, ck, 0.35, 0.06, 0.04));
+  solid.push(R3_B(0.52, 0.1, 0.56, cl, -0.35, 0.66, 0));
+  solid.push(R3_B(0.52, 0.1, 0.56, cl, 0.35, 0.66, 0));
+  // 躯干与石纹
+  solid.push(R3_B(1.28, 1.0, 0.9, c, 0, 1.25, 0));
+  solid.push(R3_B(1.1, 0.2, 0.8, cd, 0, 0.78, 0));
+  solid.push(R3_B(1.46, 0.36, 1.02, cl, 0, 1.84, 0));
+  solid.push(R3_B(0.04, 0.5, 0.02, ck, -0.36, 1.36, 0.455, 0, 0, 0.35));
+  solid.push(R3_B(0.04, 0.36, 0.02, ck, -0.24, 1.12, 0.455, 0, 0, -0.4));
+  solid.push(R3_B(0.04, 0.44, 0.02, ck, 0.34, 1.42, 0.455, 0, 0, -0.3));
+  solid.push(R3_B(0.04, 0.3, 0.02, ck, 0.46, 1.12, 0.455, 0, 0, 0.5));
+  // 肩甲
+  solid.push(R3_B(0.84, 0.6, 0.94, c, -1.03, 1.62, 0, 0, 0, -0.12));
+  solid.push(R3_B(0.84, 0.6, 0.94, c, 1.03, 1.62, 0, 0, 0, 0.12));
+  solid.push(R3_B(0.9, 0.16, 1.0, cl, -1.05, 1.9, 0, 0, 0, -0.12));
+  solid.push(R3_B(0.9, 0.16, 1.0, cl, 1.05, 1.9, 0, 0, 0, 0.12));
+  solid.push(R3_B(0.2, 0.24, 0.2, ck, -1.2, 2.06, 0, 0, 0, -0.3));
+  solid.push(R3_B(0.2, 0.24, 0.2, ck, 1.2, 2.06, 0, 0, 0, 0.3));
+  // 头
+  solid.push(R3_B(0.82, 0.68, 0.74, cl, 0, 2.25, 0));
+  solid.push(R3_B(0.86, 0.14, 0.78, c, 0, 2.6, 0));
+  solid.push(R3_B(0.3, 0.06, 0.3, ck, 0.05, 2.69, -0.05));
+  solid.push(R3_B(0.5, 0.12, 0.06, cd, 0, 2.4, 0.38));
+  // 胸口晶核
+  solid.push(R3_B(0.5, 0.5, 0.06, ck, 0, 1.3, 0.45, 0, 0, 0.785));
+  glow.push(R3_B(0.32, 0.32, 0.08, '#ffbe5c', 0, 1.3, 0.47, 0, 0, 0.785));
+  glow.push(R3_B(0.14, 0.14, 0.1, '#fff3cf', 0, 1.3, 0.49, 0, 0, 0.785));
+  // 眼睛
+  glow.push(R3_B(0.2, 0.12, 0.05, '#ffc061', -0.22, 2.32, 0.39));
+  glow.push(R3_B(0.2, 0.12, 0.05, '#ffc061', 0.22, 2.32, 0.39));
+  glow.push(R3_B(0.06, 0.05, 0.03, '#fff3cf', -0.18, 2.34, 0.42));
+  glow.push(R3_B(0.06, 0.05, 0.03, '#fff3cf', 0.26, 2.34, 0.42));
+  return { solid, glow };
+}
+function r3GuardArm() {
+  return [
+    R3_B(0.46, 0.6, 0.52, '#5f6c73', 0, -0.3, 0),
+    R3_B(0.5, 0.12, 0.56, '#9ca8ad', 0, -0.5, 0),
+    R3_B(0.56, 0.42, 0.62, '#4a555b', 0, -0.78, 0.02),
+    R3_B(0.2, 0.14, 0.2, '#7d8a91', -0.14, -1.02, 0.08),
+    R3_B(0.2, 0.14, 0.2, '#7d8a91', 0.14, -1.02, 0.08),
+  ];
+}
+
+function r3BossParts() {
+  const solid = [], glow = [];
+  const deep = '#27385f', body = '#2b426f', mid = '#405f93', head = '#3b5686', light = '#486a9c';
+  // 腿与脚
+  solid.push(R3_B(0.88, 1.2, 0.9, deep, -0.68, 0.72, 0));
+  solid.push(R3_B(0.88, 1.2, 0.9, deep, 0.68, 0.72, 0));
+  solid.push(R3_B(0.96, 0.24, 1.1, '#1c2a48', -0.68, 0.12, 0.08));
+  solid.push(R3_B(0.96, 0.24, 1.1, '#1c2a48', 0.68, 0.12, 0.08));
+  solid.push(R3_B(0.94, 0.2, 0.96, mid, -0.68, 1.36, 0));
+  solid.push(R3_B(0.94, 0.2, 0.96, mid, 0.68, 1.36, 0));
+  // 背后触须
+  for (let i = -3; i <= 3; i++) {
+    solid.push(R3_B(0.24, 1.5, 0.2, '#183d5a', i * 0.42, 2.2 - Math.abs(i) * 0.16, -0.74, 0, 0, i * 0.09));
+    solid.push(R3_B(0.16, 0.5, 0.14, '#1f4b6c', i * 0.5, 1.3 - Math.abs(i) * 0.1, -0.82, 0, 0, i * 0.16));
+  }
+  // 披风
+  solid.push(R3_B(2.9, 2.5, 0.12, '#1d3f61', 0, 2.4, -0.72));
+  solid.push(R3_B(3.2, 0.5, 0.14, '#0d2236', 0, 1.05, -0.74));
+  solid.push(R3_B(0.7, 2.2, 0.1, '#254d73', -1.2, 2.3, -0.8, 0, 0, 0.12));
+  solid.push(R3_B(0.7, 2.2, 0.1, '#254d73', 1.2, 2.3, -0.8, 0, 0, -0.12));
+  // 躯干与珊瑚甲
+  solid.push(R3_B(2.35, 2.5, 1.35, body, 0, 2.7, 0));
+  solid.push(R3_B(1.9, 0.5, 1.2, deep, 0, 1.5, 0));
+  solid.push(R3_B(1.5, 1.0, 0.2, '#c98a6a', 0, 2.95, 0.7));
+  solid.push(R3_B(1.7, 0.14, 0.24, '#e6a887', 0, 3.46, 0.7));
+  solid.push(R3_B(1.7, 0.14, 0.24, '#b87a5c', 0, 2.44, 0.7));
+  solid.push(R3_B(0.14, 0.9, 0.24, '#e6a887', -0.5, 2.95, 0.72));
+  solid.push(R3_B(0.14, 0.9, 0.24, '#e6a887', 0.5, 2.95, 0.72));
+  // 风暴核心
+  glow.push(R3_B(0.5, 0.5, 0.14, '#6fe8ff', 0, 2.95, 0.8, 0, 0, 0.785));
+  glow.push(R3_B(0.26, 0.26, 0.18, '#dcffff', 0, 2.95, 0.84, 0, 0, 0.785));
+  // 肩甲
+  solid.push(R3_B(1.15, 0.66, 1.3, light, -1.62, 3.95, 0));
+  solid.push(R3_B(1.15, 0.66, 1.3, light, 1.62, 3.95, 0));
+  solid.push(R3_B(1.25, 0.16, 1.4, '#5a7fb6', -1.62, 4.3, 0));
+  solid.push(R3_B(1.25, 0.16, 1.4, '#5a7fb6', 1.62, 4.3, 0));
+  solid.push(R3_B(0.24, 0.5, 0.24, '#d9a641', -1.9, 4.55, 0, 0, 0, 0.3));
+  solid.push(R3_B(0.24, 0.5, 0.24, '#d9a641', 1.9, 4.55, 0, 0, 0, -0.3));
+  // 头与王冠
+  solid.push(R3_B(2.15, 0.5, 1.55, mid, 0, 4.02, 0));
+  solid.push(R3_B(1.65, 1.3, 1.45, head, 0, 4.82, 0));
+  solid.push(R3_B(1.5, 0.14, 0.1, '#2b426f', 0, 5.1, 0.74));
+  solid.push(R3_B(1.7, 0.26, 1.5, '#d9a641', 0, 5.6, 0));
+  solid.push(R3_B(1.74, 0.08, 1.54, '#f0c261', 0, 5.74, 0));
+  for (let i = -2; i <= 2; i++) {
+    const h = i === 0 ? 0.72 : (Math.abs(i) === 1 ? 0.58 : 0.44);
+    solid.push(R3_B(0.24, h, 0.22, '#ffd166', i * 0.38, 5.76 + h / 2, 0.42));
+    solid.push(R3_B(0.1, 0.1, 0.1, '#6fe8ff', i * 0.38, 5.8 + h, 0.44));
+  }
+  // 眼睛与利齿
+  glow.push(R3_B(0.4, 0.18, 0.08, '#8cf1ff', -0.44, 4.9, 0.76));
+  glow.push(R3_B(0.4, 0.18, 0.08, '#8cf1ff', 0.44, 4.9, 0.76));
+  glow.push(R3_B(0.12, 0.08, 0.04, '#ffffff', -0.36, 4.93, 0.8));
+  glow.push(R3_B(0.12, 0.08, 0.04, '#ffffff', 0.52, 4.93, 0.8));
+  glow.push(R3_B(0.12, 0.14, 0.05, '#8be9ff', -0.24, 4.5, 0.75));
+  glow.push(R3_B(0.12, 0.14, 0.05, '#8be9ff', 0, 4.46, 0.75));
+  glow.push(R3_B(0.12, 0.14, 0.05, '#8be9ff', 0.24, 4.5, 0.75));
+  return { solid, glow };
+}
+function r3BossArm(left) {
+  return [
+    R3_B(0.72, 1.5, 0.82, '#334c7b', 0, -0.75, 0),
+    R3_B(0.78, 0.2, 0.88, '#486a9c', 0, -1.4, 0),
+    R3_B(0.8, 0.6, 0.9, '#27385f', 0, -1.8, 0.02),
+    R3_B(0.22, 0.2, 0.22, '#405f93', -0.2, -2.16, 0.1),
+    R3_B(0.22, 0.2, 0.22, '#405f93', 0.2, -2.16, 0.1),
+  ];
+}
+function r3TridentParts() {
+  const solid = [], glow = [];
+  solid.push(R3_B(0.16, 5.2, 0.16, '#7d6a57', 0, 0, 0));
+  solid.push(R3_B(0.24, 0.3, 0.24, '#d9a641', 0, 2.4, 0));
+  solid.push(R3_B(1.1, 0.16, 0.18, '#b9eaff', 0, 2.66, 0));
+  solid.push(R3_B(0.16, 0.9, 0.16, '#b9eaff', -0.5, 3.1, 0));
+  solid.push(R3_B(0.16, 0.9, 0.16, '#b9eaff', 0.5, 3.1, 0));
+  solid.push(R3_B(0.18, 1.2, 0.18, '#b9eaff', 0, 3.3, 0));
+  glow.push(R3_B(0.1, 0.26, 0.1, '#ffffff', -0.5, 3.66, 0));
+  glow.push(R3_B(0.1, 0.26, 0.1, '#ffffff', 0.5, 3.66, 0));
+  glow.push(R3_B(0.12, 0.32, 0.12, '#ffffff', 0, 4.04, 0));
+  return { solid, glow };
+}
+
 function r3CreateEnemyModel(e) {
   const g = new THREE.Group();
   g.userData.r3Enemy = e;
   if (e.kind === 'boss') {
     r3AddDisc(g, 1.9);
-    r3AddBox(g, 0.88, 1.45, 0.9, '#27385f', -0.68, 0.78, 0);
-    r3AddBox(g, 0.88, 1.45, 0.9, '#27385f', 0.68, 0.78, 0);
-    r3AddBox(g, 2.35, 2.6, 1.35, '#2b426f', 0, 2.7, 0);
-    r3AddBox(g, 1.15, 0.86, 0.2, '#58a7bd', 0, 2.95, 0.74, 0, 0, 0, 0x164d63);
-    r3AddBox(g, 2.15, 0.55, 1.55, '#405f93', 0, 4.02, 0);
-    r3AddBox(g, 1.65, 1.4, 1.45, '#3b5686', 0, 4.82, 0);
-    r3AddBox(g, 0.36, 0.17, 0.08, '#8cf1ff', -0.44, 4.98, 0.76, 0, 0, 0, 0x4ccbe8);
-    r3AddBox(g, 0.36, 0.17, 0.08, '#8cf1ff', 0.44, 4.98, 0.76, 0, 0, 0, 0x4ccbe8);
-    r3AddBox(g, 0.42, 0.16, 0.1, '#151c2f', -0.44, 5.14, 0.77);
-    r3AddBox(g, 0.42, 0.16, 0.1, '#151c2f', 0.44, 5.14, 0.77);
-    r3AddBox(g, 1.7, 0.24, 1.25, '#d9a641', 0, 5.72, 0, 0, 0, 0, 0x5a3d10);
-    for (let i = -2; i <= 2; i++) r3AddBox(g, 0.22, i === 0 ? 0.72 : (Math.abs(i) === 1 ? 0.58 : 0.44), 0.22, '#ffd166', i * 0.38, 5.96 + (i === 0 ? 0.12 : 0), 0.36, 0, 0, 0, 0x6d4913);
-    r3AddBox(g, 1.15, 0.66, 1.3, '#486a9c', -1.62, 3.95, 0);
-    r3AddBox(g, 1.15, 0.66, 1.3, '#486a9c', 1.62, 3.95, 0);
-    const armL = r3AddBox(g, 0.72, 2.3, 0.82, '#334c7b', -1.67, 2.72, 0);
-    const armR = r3AddBox(g, 0.72, 2.3, 0.82, '#334c7b', 1.67, 2.72, 0);
+    const p = r3BossParts();
+    g.add(r3Merged(p.solid, false, 'boss-solid'));
+    g.add(r3Merged(p.glow, true, 'boss-glow'));
+    const armL = r3AddPivot(g, -1.67, 3.85, 0);
+    armL.add(r3Merged(r3BossArm(true), false, 'boss-arm'));
+    const armR = r3AddPivot(g, 1.67, 3.85, 0);
+    armR.add(r3Merged(r3BossArm(false), false, 'boss-arm'));
+    // 三叉戟立在身侧（与 2D 版一致：竖握、叉尖与王冠齐平），攻击时前刺
+    const tri = r3AddPivot(g, 2.12, 2.5, 0.45);
+    tri.rotation.x = 0.1;
+    const tp = r3TridentParts();
+    tri.add(r3Merged(tp.solid, false, 'boss-trident'));
+    tri.add(r3Merged(tp.glow, true, 'boss-trident-glow'));
+    g.userData.tri = tri;
     const ring = new THREE.Mesh(new THREE.TorusGeometry(1.9, 0.075, 6, 36), new THREE.MeshBasicMaterial({ color: 0x74e3ff, transparent: true, opacity: 0.8 }));
     ring.rotation.x = Math.PI / 2; ring.position.y = 4.35; g.add(ring);
-    g.userData.armL = armL; g.userData.armR = armR; g.userData.ring = ring; g.userData.baseScale = 1.0;
+    const ring2 = new THREE.Mesh(new THREE.TorusGeometry(2.35, 0.045, 6, 36), new THREE.MeshBasicMaterial({ color: 0x8cf1ff, transparent: true, opacity: 0.5 }));
+    ring2.rotation.x = Math.PI / 2; ring2.position.y = 2.6; g.add(ring2);
+    g.userData.armL = armL; g.userData.armR = armR; g.userData.ring = ring; g.userData.ring2 = ring2; g.userData.baseScale = 1.0;
   } else if (e.kind === 'guard') {
-    const c = '#7d8a91', cd = '#5f6c73', cl = '#9ca8ad';
     r3AddDisc(g, 0.72);
-    r3AddBox(g, 0.48, 0.68, 0.52, cd, -0.35, 0.34, 0);
-    r3AddBox(g, 0.48, 0.68, 0.52, cd, 0.35, 0.34, 0);
-    r3AddBox(g, 1.28, 1.12, 0.9, c, 0, 1.25, 0);
-    r3AddBox(g, 1.46, 0.36, 1.02, cl, 0, 1.84, 0);
-    r3AddBox(g, 0.82, 0.68, 0.74, cl, 0, 2.25, 0);
-    r3AddBox(g, 0.17, 0.12, 0.05, '#ffd166', -0.22, 2.32, 0.39, 0, 0, 0, 0x8b5a10);
-    r3AddBox(g, 0.17, 0.12, 0.05, '#ffd166', 0.22, 2.32, 0.39, 0, 0, 0, 0x8b5a10);
-    r3AddBox(g, 0.84, 0.82, 0.94, c, -1.03, 1.5, 0, 0, 0, -0.12);
-    r3AddBox(g, 0.84, 0.82, 0.94, c, 1.03, 1.5, 0, 0, 0, 0.12);
-    g.userData.armL = r3AddBox(g, 0.46, 1.0, 0.52, cd, -1.17, 0.9, 0);
-    g.userData.armR = r3AddBox(g, 0.46, 1.0, 0.52, cd, 1.17, 0.9, 0);
-    g.userData.baseScale = 1.0;
+    const p = r3GuardParts();
+    g.add(r3Merged(p.solid, false, 'guard-solid'));
+    g.add(r3Merged(p.glow, true, 'guard-glow'));
+    const armL = r3AddPivot(g, -1.17, 1.5, 0);
+    armL.add(r3Merged(r3GuardArm(), false, 'guard-arm'));
+    const armR = r3AddPivot(g, 1.17, 1.5, 0);
+    armR.add(r3Merged(r3GuardArm(), false, 'guard-arm'));
+    g.userData.armL = armL; g.userData.armR = armR; g.userData.baseScale = 1.0;
   } else {
     const elite = !!e.elite;
-    const bodyColor = elite ? '#52223c' : '#342447';
-    const bodyEm = elite ? 0x24101c : 0x190d28;
     r3AddDisc(g, 0.48);
-    r3AddBox(g, 0.86, 0.92, 0.68, bodyColor, 0, 0.86, 0, 0, 0, 0, bodyEm);
-    r3AddBox(g, 0.72, 0.58, 0.64, elite ? '#6a2a48' : '#3d2b56', 0, 1.55, 0, 0, 0, 0, 0x1e1030);
-    r3AddBox(g, 0.16, 0.24, 0.16, '#ff78ae', -0.25, 1.92, 0, 0, 0, -0.25, 0x9f2554);
-    r3AddBox(g, 0.16, 0.24, 0.16, '#ff78ae', 0.25, 1.92, 0, 0, 0, 0.25, 0x9f2554);
-    r3AddBox(g, 0.14, 0.12, 0.04, '#ff93c4', -0.16, 1.58, 0.335, 0, 0, 0, 0xc53067);
-    r3AddBox(g, 0.14, 0.12, 0.04, '#ff93c4', 0.16, 1.58, 0.335, 0, 0, 0, 0xc53067);
-    g.userData.armL = r3AddBox(g, elite ? 0.28 : 0.23, 0.56, 0.28, bodyColor, -0.57, 1.02, 0, 0, 0, -0.18, 0x180c26);
-    g.userData.armR = r3AddBox(g, elite ? 0.28 : 0.23, 0.56, 0.28, bodyColor, 0.57, 1.02, 0, 0, 0, 0.18, 0x180c26);
-    g.userData.baseScale = elite ? 1.18 : 1.0;
+    const p = r3ShadowParts(elite);
+    g.add(r3Merged(p.solid, false, elite ? 'shadow-elite-solid' : 'shadow-solid'));
+    g.add(r3Merged(p.glow, true, elite ? 'shadow-elite-glow' : 'shadow-glow'));
+    const armL = r3AddPivot(g, -0.57, 1.3, 0);
+    armL.add(r3Merged(r3ShadowArm(elite), false, elite ? 'shadow-elite-arm' : 'shadow-arm'));
+    const armR = r3AddPivot(g, 0.57, 1.3, 0);
+    armR.add(r3Merged(r3ShadowArm(elite), false, elite ? 'shadow-elite-arm' : 'shadow-arm'));
+    g.userData.armL = armL; g.userData.armR = armR; g.userData.baseScale = elite ? 1.18 : 1.0;
   }
   g.scale.setScalar(g.userData.baseScale || 1);
   r3EnemyGroup.add(g);
@@ -10747,12 +11453,19 @@ function r3SyncEnemies(t) {
       base *= 0.5 + 0.5 * k;
     }
     if (e.flash > 0) base *= 1 + Math.min(0.16, e.flash * 0.8);
+    if (e.kind === 'boss' && e.enraged) base *= 1.08;
     g.scale.setScalar(base);
     if (e.kind === 'boss') {
       const armR = g.userData.armR, armL = g.userData.armL;
-      if (armR) armR.rotation.x = e.attackT > 0 ? -1.15 + Math.sin((1 - clamp(e.attackT / 0.45, 0, 1)) * Math.PI) * 1.9 : Math.sin(t * 1.15) * 0.08;
+      const atk = e.attackT > 0 ? Math.sin((1 - clamp(e.attackT / 0.45, 0, 1)) * Math.PI) : 0;
+      if (armR) armR.rotation.x = Math.sin(t * 1.15) * 0.08 - atk * 1.5;
       if (armL) armL.rotation.x = Math.sin(t * 0.9 + 1.2) * 0.08;
+      if (g.userData.tri) {
+        g.userData.tri.rotation.x = 0.1 + atk * 1.25;
+        g.userData.tri.position.y = 2.5 + atk * 0.5;
+      }
       if (g.userData.ring) g.userData.ring.rotation.z = t * 0.55;
+      if (g.userData.ring2) g.userData.ring2.rotation.z = -t * 0.35;
     } else if (e.kind === 'guard') {
       const armR = g.userData.armR, armL = g.userData.armL;
       if (armR) armR.rotation.x = e.attackT > 0 ? -1.2 + Math.sin((1 - clamp(e.attackT / 0.32, 0, 1)) * Math.PI) * 1.8 : Math.sin(t * 1.3 + (e.seed || 0)) * 0.1;
@@ -10769,58 +11482,189 @@ function r3SyncEnemies(t) {
 const r3ArmyUnits = new Map();
 const r3ArmyBases = new Map();
 const r3ArmyLabels = new Map();
+
+function r3SoldierParts() {
+  const armor = '#3b8078', armorD = '#2f6660', pants = '#274e52', skin = '#e8b98a', helmet = '#2b7770', leather = '#9b774c';
+  const body = [];
+  // 躯干、护甲片、腰带
+  body.push(R3_B(0.58, 0.6, 0.34, armor, 0, 0.86, 0));
+  body.push(R3_B(0.6, 0.08, 0.36, leather, 0, 0.6, 0));
+  body.push(R3_B(0.1, 0.1, 0.03, '#ffd166', 0, 0.6, 0.185));
+  body.push(R3_B(0.2, 0.26, 0.02, '#5fa88f', -0.12, 0.92, 0.175));
+  body.push(R3_B(0.14, 0.22, 0.02, '#2c5a52', 0.14, 0.9, 0.175));
+  body.push(R3_B(0.16, 0.08, 0.22, skin, 0, 1.14, 0));
+  // 背包与铺盖卷
+  body.push(R3_B(0.4, 0.44, 0.18, '#426650', 0, 0.9, -0.26));
+  body.push(R3_B(0.44, 0.1, 0.2, '#34543f', 0, 0.72, -0.26));
+  body.push(R3_B(0.48, 0.13, 0.17, '#c9b48a', 0, 1.17, -0.26));
+  // 头、眼睛、护目条
+  body.push(R3_B(0.46, 0.44, 0.44, skin, 0, 1.37, 0));
+  body.push(R3_B(0.06, 0.08, 0.03, '#1c211c', -0.1, 1.4, 0.225));
+  body.push(R3_B(0.06, 0.08, 0.03, '#1c211c', 0.1, 1.4, 0.225));
+  body.push(R3_B(0.4, 0.03, 0.02, '#e8f6f2', 0, 1.455, 0.225));
+  body.push(R3_B(0.14, 0.03, 0.02, '#a35a44', 0, 1.27, 0.225));
+  // 头盔
+  body.push(R3_B(0.62, 0.05, 0.62, '#3b8078', 0, 1.6, 0));
+  body.push(R3_B(0.56, 0.13, 0.56, helmet, 0, 1.68, 0));
+  body.push(R3_B(0.4, 0.05, 0.4, '#3b8078', 0, 1.76, 0));
+  // 长矛（握在右手一侧）
+  body.push(R3_B(0.06, 1.5, 0.06, '#8d693c', 0.52, 1.0, 0.04, 0, 0, -0.1));
+  body.push(R3_B(0.07, 0.1, 0.07, '#5f4729', 0.6, 1.78, 0.04, 0, 0, -0.1));
+  body.push(R3_B(0.14, 0.22, 0.07, '#dce7e5', 0.63, 1.92, 0.04, 0, 0, -0.1));
+  body.push(R3_B(0.06, 0.12, 0.05, '#ffffff', 0.65, 2.07, 0.04, 0, 0, -0.1));
+  const leg = [
+    R3_B(0.26, 0.42, 0.28, pants, 0, -0.21, 0),
+    R3_B(0.28, 0.06, 0.3, '#1f3f43', 0, -0.42, 0),
+    R3_B(0.28, 0.14, 0.34, '#1b2b37', 0, -0.5, 0.03),
+  ];
+  const arm = [
+    R3_B(0.22, 0.1, 0.26, armor, 0, -0.02, 0),
+    R3_B(0.19, 0.3, 0.23, armorD, 0, -0.18, 0),
+    R3_B(0.17, 0.18, 0.2, skin, 0, -0.4, 0),
+    R3_B(0.15, 0.1, 0.17, skin, 0, -0.52, 0.01),
+  ];
+  return { body, leg, arm };
+}
+function r3SoldierTool(task) {
+  const handle = [R3_B(0.05, 0.5, 0.05, '#6f5333', 0, -0.2, 0.14, 0, -0.7, 0)];
+  if (task === 'wood') handle.push(R3_B(0.05, 0.16, 0.2, '#c7d2d6', 0, -0.36, 0.36, 0, -0.7, 0), R3_B(0.03, 0.2, 0.06, '#eef7fa', 0, -0.42, 0.44, 0, -0.7, 0));
+  else if (task === 'stone') handle.push(R3_B(0.05, 0.07, 0.36, '#c7d2d6', 0, -0.38, 0.38, 0, -0.7, 0), R3_B(0.04, 0.05, 0.1, '#eef7fa', 0, -0.44, 0.54, 0, -1.1, 0));
+  else handle.push(R3_B(0.04, 0.05, 0.26, '#c7d2d6', 0, -0.4, 0.38, 0, -0.7, 0), R3_B(0.04, 0.16, 0.05, '#c7d2d6', 0, -0.48, 0.52, 0, -0.2, 0));
+  return handle;
+}
 function r3CreateSoldier() {
   const g = new THREE.Group();
   r3AddDisc(g, 0.32);
-  const legL = r3AddBox(g, 0.26, 0.56, 0.28, '#274e52', -0.17, 0.31, 0);
-  const legR = r3AddBox(g, 0.26, 0.56, 0.28, '#274e52', 0.17, 0.31, 0);
-  r3AddBox(g, 0.58, 0.6, 0.34, '#3b8078', 0, 0.86, 0);
-  r3AddBox(g, 0.46, 0.44, 0.44, '#e8b98a', 0, 1.37, 0);
-  r3AddBox(g, 0.06, 0.08, 0.03, '#1c211c', -0.1, 1.42, 0.225);
-  r3AddBox(g, 0.06, 0.08, 0.03, '#1c211c', 0.1, 1.42, 0.225);
-  r3AddBox(g, 0.58, 0.13, 0.58, '#2b7770', 0, 1.66, 0);
-  const armL = r3AddBox(g, 0.19, 0.54, 0.23, '#e8b98a', -0.4, 0.85, 0);
-  const armR = r3AddBox(g, 0.19, 0.54, 0.23, '#e8b98a', 0.4, 0.85, 0);
-  r3AddBox(g, 0.06, 1.5, 0.06, '#8d693c', 0.52, 1.0, 0.04, 0, 0, -0.1);
-  r3AddBox(g, 0.14, 0.25, 0.07, '#dce7e5', 0.62, 1.85, 0.04, 0, 0, -0.1);
+  const p = r3SoldierParts();
+  g.add(r3Merged(p.body, false, 'soldier-body'));
+  const limb = (x, y, parts, key) => {
+    const pv = r3AddPivot(g, x, y, 0);
+    pv.add(r3Merged(parts, false, key));
+    return pv;
+  };
+  const legL = limb(-0.17, 0.58, p.leg, 'soldier-leg');
+  const legR = limb(0.17, 0.58, p.leg, 'soldier-leg');
+  const armL = limb(-0.4, 1.1, p.arm, 'soldier-arm');
+  const armR = limb(0.4, 1.1, p.arm, 'soldier-arm');
+  // 羽饰：战斗 / 集合时为暖色，其余为冷色
+  const plumeFight = r3Merged([R3_B(0.07, 0.3, 0.2, '#ffb28c', 0, 1.92, -0.02), R3_B(0.05, 0.12, 0.14, '#ffd9c2', 0, 2.1, -0.04)], false, 'soldier-plume-fight');
+  const plumeCalm = r3Merged([R3_B(0.07, 0.3, 0.2, '#a9f0d1', 0, 1.92, -0.02), R3_B(0.05, 0.12, 0.14, '#d6fff0', 0, 2.1, -0.04)], false, 'soldier-plume-calm');
+  plumeFight.visible = false;
+  g.add(plumeFight, plumeCalm);
+  // 工作工具：伐木斧 / 采石镐 / 采集镰
+  const toolPivot = r3AddPivot(armR, 0, -0.5, 0.04);
+  const tools = {};
+  for (const task of ['wood', 'stone', 'fiber']) {
+    const m = r3Merged(r3SoldierTool(task), false, 'soldier-tool-' + task);
+    m.visible = false;
+    toolPivot.add(m);
+    tools[task] = m;
+  }
   g.scale.setScalar(0.62);
   r3ArmyGroup.add(g);
-  return { group: g, legL, legR, armL, armR, ang: 0, lx: null, ly: null };
+  return { group: g, legL, legR, armL, armR, plumeFight, plumeCalm, tools, taskKey: '', ang: 0, lx: null, ly: null };
 }
 function r3BuildTank() {
   const g = new THREE.Group();
-  r3AddBox(g, 0.22, 0.28, 1.15, '#263332', -0.42, 0.2, 0);
-  r3AddBox(g, 0.22, 0.28, 1.15, '#263332', 0.42, 0.2, 0);
-  r3AddBox(g, 0.84, 0.34, 1.2, '#537b56', 0, 0.42, 0);
-  r3AddBox(g, 0.55, 0.34, 0.6, '#648c66', 0, 0.76, -0.05);
-  r3AddBox(g, 0.1, 0.1, 0.95, '#293a34', 0, 0.78, 0.62);
-  r3AddBox(g, 0.035, 0.5, 0.035, '#1e2c28', -0.23, 1.12, -0.1);
+  const p = [];
+  for (const sx of [-1, 1]) {
+    p.push(R3_B(0.22, 0.3, 1.2, '#263332', sx * 0.42, 0.2, 0));
+    p.push(R3_B(0.25, 0.05, 1.25, '#3a4744', sx * 0.42, 0.37, 0));
+    for (let i = 0; i < 5; i++) p.push(R3_B(0.05, 0.17, 0.17, '#596861', sx * 0.535, 0.16, -0.44 + i * 0.22));
+    p.push(R3_B(0.05, 0.12, 0.3, '#1b2626', sx * 0.535, 0.2, 0));
+  }
+  p.push(R3_B(0.84, 0.3, 1.2, '#537b56', 0, 0.47, 0));
+  p.push(R3_B(0.8, 0.12, 0.22, '#648c66', 0, 0.56, 0.55, 0, 0.5, 0));
+  p.push(R3_B(0.6, 0.16, 0.2, '#47694b', 0, 0.66, -0.5));
+  p.push(R3_B(0.55, 0.3, 0.6, '#648c66', 0, 0.77, -0.05));
+  p.push(R3_B(0.2, 0.06, 0.2, '#7fa873', 0.08, 0.95, -0.12));
+  p.push(R3_B(0.22, 0.2, 0.12, '#4a7150', 0, 0.77, 0.27));
+  p.push(R3_B(0.1, 0.1, 0.95, '#293a34', 0, 0.77, 0.62));
+  p.push(R3_B(0.06, 0.03, 0.7, '#9aaf8d', 0, 0.83, 0.62));
+  p.push(R3_B(0.14, 0.14, 0.14, '#1e2c28', 0, 0.77, 1.08));
+  p.push(R3_B(0.035, 0.5, 0.035, '#1e2c28', -0.23, 1.12, -0.1));
+  p.push(R3_B(0.06, 0.06, 0.06, '#ffd166', -0.23, 1.39, -0.1));
+  p.push(R3_B(0.14, 0.02, 0.14, '#ffd166', 0.43, 0.56, 0.2));
+  p.push(R3_B(0.14, 0.02, 0.14, '#ffd166', -0.43, 0.56, 0.2));
+  g.add(r3Merged(p, false, 'tank'));
   return g;
 }
 function r3BuildMG() {
   const g = new THREE.Group();
-  r3AddBox(g, 0.18, 0.58, 0.18, '#30413d', 0, 0.29, 0);
-  r3AddBox(g, 0.5, 0.14, 0.38, '#4b5d55', 0, 0.62, 0);
-  r3AddBox(g, 0.16, 0.16, 0.66, '#6a7c73', 0, 0.76, 0.25);
-  r3AddBox(g, 0.11, 0.06, 0.22, '#b9a567', -0.17, 0.66, 0.04);
+  const p = [];
+  p.push(R3_B(0.06, 0.66, 0.06, '#30413d', -0.17, 0.28, 0.02, 0, 0, 0.45));
+  p.push(R3_B(0.06, 0.66, 0.06, '#30413d', 0.17, 0.28, 0.02, 0, 0, -0.45));
+  p.push(R3_B(0.06, 0.66, 0.06, '#30413d', 0, 0.28, -0.18, 0, -0.45, 0));
+  p.push(R3_B(0.5, 0.12, 0.38, '#4b5d55', 0, 0.62, 0));
+  p.push(R3_B(0.16, 0.16, 0.5, '#6a7c73', 0, 0.76, 0.1));
+  p.push(R3_B(0.1, 0.1, 0.26, '#8d9a92', 0, 0.77, 0.44));
+  p.push(R3_B(0.07, 0.07, 0.6, '#1e2b2d', 0, 0.77, 0.62));
+  p.push(R3_B(0.1, 0.1, 0.07, '#1e2b2d', 0, 0.77, 0.92));
+  p.push(R3_B(0.2, 0.18, 0.26, '#8d8a5d', -0.2, 0.72, 0.04));
+  p.push(R3_B(0.12, 0.03, 0.05, '#d6b35e', -0.08, 0.78, 0.04));
+  p.push(R3_B(0.2, 0.05, 0.05, '#2d3939', 0, 0.74, -0.2));
+  p.push(R3_B(0.04, 0.08, 0.04, '#2d3939', 0.06, 0.88, 0.1));
+  g.add(r3Merged(p, false, 'mg'));
   return g;
 }
 function r3BuildMortar() {
   const g = new THREE.Group();
-  r3AddBox(g, 0.6, 0.15, 0.6, '#3e4a4a', 0, 0.08, 0);
-  const tube = r3AddBox(g, 0.22, 0.85, 0.22, '#556461', 0, 0.58, 0, -0.42, 0, 0);
-  r3AddBox(g, 0.08, 0.42, 0.08, '#2d3939', -0.24, 0.32, 0.15);
-  r3AddBox(g, 0.08, 0.42, 0.08, '#2d3939', 0.24, 0.32, 0.15);
-  g.userData.tube = tube;
+  const p = [];
+  p.push(R3_B(0.6, 0.12, 0.6, '#3e4a4a', 0, 0.07, 0));
+  p.push(R3_B(0.44, 0.05, 0.44, '#556461', 0, 0.15, 0));
+  // 炮管（向后倾斜）与炮口
+  p.push(R3_B(0.22, 0.85, 0.22, '#556461', 0, 0.58, -0.17, 0, -0.42, 0));
+  p.push(R3_B(0.27, 0.09, 0.27, '#2d3939', 0, 0.955, -0.335, 0, -0.42, 0));
+  p.push(R3_B(0.15, 0.05, 0.15, '#0e1719', 0, 0.99, -0.352, 0, -0.42, 0));
+  p.push(R3_B(0.27, 0.07, 0.27, '#3e4a4a', 0, 0.3, -0.035, 0, -0.42, 0));
+  // 支架
+  p.push(R3_B(0.07, 0.66, 0.07, '#2d3939', -0.22, 0.32, 0.14, 0, 0.15, 0.32));
+  p.push(R3_B(0.07, 0.66, 0.07, '#2d3939', 0.22, 0.32, 0.14, 0, 0.15, -0.32));
+  p.push(R3_B(0.5, 0.05, 0.05, '#2d3939', 0, 0.6, 0.2));
+  // 炮弹
+  p.push(R3_B(0.1, 0.2, 0.1, '#b9a46a', 0.38, 0.1, 0.1));
+  p.push(R3_B(0.1, 0.2, 0.1, '#b9a46a', 0.46, 0.1, -0.03));
+  p.push(R3_B(0.1, 0.2, 0.1, '#8f7d48', 0.42, 0.1, 0.2));
+  p.push(R3_B(0.07, 0.06, 0.07, '#2d3939', 0.38, 0.23, 0.1));
+  p.push(R3_B(0.07, 0.06, 0.07, '#2d3939', 0.46, 0.23, -0.03));
+  g.add(r3Merged(p, false, 'mortar'));
   return g;
 }
 function r3BuildBoat() {
   const g = new THREE.Group();
-  r3AddBox(g, 0.95, 0.34, 1.9, '#4a7c8c', 0, 0.25, 0);
-  r3AddBox(g, 0.7, 0.24, 1.3, '#79a6b2', 0, 0.48, 0.05);
-  r3AddBox(g, 0.55, 0.44, 0.62, '#d7d3b3', 0, 0.72, -0.35);
-  r3AddBox(g, 0.1, 0.1, 0.72, '#25363f', 0.0, 0.68, 0.42);
-  r3AddBox(g, 0.7, 0.28, 0.15, '#dfe9e4', 0, 0.33, 0.88);
+  const p = [];
+  p.push(R3_B(0.8, 0.2, 1.7, '#3f6f7d', 0, 0.16, 0));
+  p.push(R3_B(0.14, 0.28, 1.7, '#4a7c8c', -0.42, 0.3, 0));
+  p.push(R3_B(0.14, 0.28, 1.7, '#4a7c8c', 0.42, 0.3, 0));
+  p.push(R3_B(0.9, 0.3, 0.14, '#3f6f7d', 0, 0.3, -0.86));
+  p.push(R3_B(0.6, 0.26, 0.4, '#376b76', 0, 0.3, 1.0));
+  p.push(R3_B(0.32, 0.22, 0.3, '#2f5b66', 0, 0.3, 1.3));
+  p.push(R3_B(0.98, 0.05, 1.74, '#79a6b2', 0, 0.46, 0));
+  p.push(R3_B(0.7, 0.05, 1.5, '#b8d3cf', 0, 0.44, 0.02));
+  // 驾驶舱
+  p.push(R3_B(0.55, 0.4, 0.6, '#d7d3b3', 0, 0.68, -0.38));
+  p.push(R3_B(0.62, 0.06, 0.68, '#e6e2c6', 0, 0.9, -0.38));
+  p.push(R3_B(0.42, 0.14, 0.03, '#5ba9ba', 0, 0.74, -0.075));
+  p.push(R3_B(0.03, 0.14, 0.4, '#5ba9ba', -0.285, 0.74, -0.38));
+  p.push(R3_B(0.03, 0.14, 0.4, '#5ba9ba', 0.285, 0.74, -0.38));
+  // 火炮底座
+  p.push(R3_B(0.36, 0.2, 0.36, '#91a5a0', 0, 0.56, 0.42));
+  // 小旗
+  p.push(R3_B(0.04, 0.62, 0.04, '#3a4a48', -0.3, 1.14, -0.62));
+  p.push(R3_B(0.28, 0.16, 0.03, '#ff9c8a', -0.14, 1.34, -0.62));
+  g.add(r3Merged(p, false, 'boat'));
+  const gun = r3AddPivot(g, 0, 0.72, 0.42);
+  gun.add(r3Merged([
+    R3_B(0.12, 0.12, 0.8, '#1d2a2c', 0, 0, 0.4),
+    R3_B(0.07, 0.04, 0.7, '#829691', 0, 0.07, 0.4),
+    R3_B(0.17, 0.17, 0.16, '#263638', 0, 0, 0.82),
+    R3_B(0.5, 0.34, 0.06, '#657a75', 0, 0.08, 0.12),
+    R3_B(0.2, 0.18, 0.24, '#485b58', 0, 0, -0.04),
+  ], false, 'boat-gun'));
+  const flash = r3Merged([R3_B(0.22, 0.22, 0.22, '#ffd26e', 0, 0, 0.98, 0, 0, 0.785), R3_B(0.12, 0.12, 0.3, '#fff6d4', 0, 0, 1.02)], true, 'boat-flash');
+  flash.visible = false;
+  gun.add(flash);
+  g.userData.gun = gun; g.userData.flash = flash;
   return g;
 }
 function r3TaskFlagColor(task) {
@@ -10838,10 +11682,13 @@ function r3CreateArmyBase(a) {
   const sig = r3ArmyWeaponSig(a);
   const w = a.weapons || {};
   r3AddBox(g, 0.055, 1.85, 0.055, '#2c3030', -0.58, 0.94, 0);
+  r3AddBox(g, 0.09, 0.09, 0.09, '#ffd166', -0.58, 1.9, 0);
+  r3AddBox(g, 0.2, 0.1, 0.2, '#5a5148', -0.58, 0.05, 0);
   const flagMat = new THREE.MeshLambertMaterial({ color: r3TaskFlagColor(a.task) });
   const flag = new THREE.Mesh(r3UnitBox, flagMat);
   flag.scale.set(0.46, 0.26, 0.04);
   flag.position.set(-0.36, 1.74, 0);
+  flag.castShadow = true;
   g.add(flag);
   if (w.tank) { const m = r3BuildTank(); m.position.set(-1.05, 0, 0.72); g.add(m); }
   if (w.mg) { const m = r3BuildMG(); m.position.set(-0.58, 0, 0.56); g.add(m); }
@@ -10856,6 +11703,9 @@ function r3SyncArmies(t) {
   const unitSet = new Set();
   for (const a of armies) {
     const list = a.units || [];
+    const fighting = a.task === 'fight' || a.task === 'rally';
+    const toolTask = a.task === 'wood' ? 'wood' : a.task === 'stone' ? 'stone' : 'fiber';
+    const working = isArmyWorkTask(a.task);
     for (const u of list) {
       unitSet.add(u);
       let rec = r3ArmyUnits.get(u);
@@ -10871,8 +11721,17 @@ function r3SyncArmies(t) {
       const sw = u.moving ? Math.sin(u.walkPhase || 0) * 0.56 : 0;
       rec.legL.rotation.x = sw; rec.legR.rotation.x = -sw;
       rec.armL.rotation.x = -sw * 0.8;
-      rec.armR.rotation.x = u.flash > 0 ? -1.0 : sw * 0.8;
+      // 采集 / 伐木 / 采石时挥动工具；战斗时举矛刺击
+      if (working) rec.armR.rotation.x = -0.7 + Math.sin(t * 7 + (u.seed || 0)) * 0.7;
+      else rec.armR.rotation.x = u.flash > 0 ? -1.0 : sw * 0.8;
       rec.group.scale.setScalar(u.flash > 0 ? 0.62 * 1.08 : 0.62);
+      const key = (fighting ? 'f' : 'c') + (working ? toolTask : '');
+      if (key !== rec.taskKey) {
+        rec.taskKey = key;
+        rec.plumeFight.visible = fighting;
+        rec.plumeCalm.visible = !fighting;
+        for (const k in rec.tools) rec.tools[k].visible = working && k === toolTask;
+      }
     }
     // 基地 / 军械 / 旗帜
     let base = r3ArmyBases.get(a);
@@ -10889,6 +11748,12 @@ function r3SyncArmies(t) {
         base.boat.visible = true;
         base.boat.position.set(r3X(spot.x), 0.32 + Math.sin(t * 4.2 + (a.seed || 0)) * 0.035, r3Z(spot.y));
         base.boat.rotation.y = Math.sin(t * 0.8 + (a.seed || 0)) * 0.08;
+        // 火炮朝向：把 2D 版的屏幕瞄准角换算成 3D 偏航角
+        const aim = Number.isFinite(a.boatAim) ? a.boatAim : -0.5;
+        const ca = Math.cos(aim), sa = Math.sin(aim);
+        const gx = ca + sa, gy = -ca + sa;
+        base.boat.userData.gun.rotation.y = Math.atan2(gx, gy);
+        base.boat.userData.flash.visible = a.boatFlash > 0;
       } else base.boat.visible = false;
     }
     // DOM 名称标签
@@ -10937,8 +11802,21 @@ function r3SyncArmies(t) {
 // ------------------------------- 营火 -------------------------------
 const R3_FLAME_A = new THREE.MeshBasicMaterial({ color: 0xff8b3d, transparent: true, opacity: 0.92 });
 const R3_FLAME_B = new THREE.MeshBasicMaterial({ color: 0xffd56b, transparent: true, opacity: 0.96 });
-const R3_LOG_MAT = new THREE.MeshLambertMaterial({ color: 0x68442b });
-const R3_STONE_MAT = new THREE.MeshLambertMaterial({ color: 0x7f8c92 });
+const R3_FLAME_C = new THREE.MeshBasicMaterial({ color: 0xfff6d4, transparent: true, opacity: 0.96 });
+function r3FirePitParts() {
+  const p = [];
+  p.push(R3_B(0.7, 0.04, 0.7, '#3a3532', 0, 0.02, 0));
+  for (let i = 0; i < 8; i++) {
+    const a = i / 8 * TAU + 0.2;
+    p.push(R3_B(0.2, 0.16 + (i % 2) * 0.05, 0.17, i % 2 ? '#7f8c92' : '#6c777e', Math.cos(a) * 0.46, 0.09, Math.sin(a) * 0.46, -a));
+  }
+  p.push(R3_B(0.74, 0.15, 0.17, '#68442b', 0, 0.15, 0, 0.3));
+  p.push(R3_B(0.74, 0.15, 0.17, '#7a5535', 0, 0.17, 0, 0.3 + Math.PI / 3));
+  p.push(R3_B(0.7, 0.14, 0.16, '#5c3b24', 0, 0.27, 0, 0.3 + Math.PI * 2 / 3));
+  p.push(R3_B(0.1, 0.1, 0.1, '#2a2420', 0.12, 0.13, 0.1));
+  p.push(R3_B(0.08, 0.08, 0.08, '#2a2420', -0.14, 0.13, -0.06));
+  return p;
+}
 function r3SyncFires(t) {
   if (!world) return;
   const fires = world.fires || [];
@@ -10950,35 +11828,26 @@ function r3SyncFires(t) {
     for (const tile of fires) {
       const g = new THREE.Group();
       g.position.set(r3X(tile.x + 0.5), tile.h, r3Z(tile.y + 0.5));
-      for (let i = 0; i < 3; i++) {
-        const log = new THREE.Mesh(r3UnitBox, R3_LOG_MAT);
-        log.scale.set(0.72, 0.15, 0.18);
-        log.position.y = 0.16 + (i === 2 ? 0.1 : 0);
-        log.rotation.y = i * Math.PI / 3 - 0.3;
-        log.castShadow = true;
-        g.add(log);
-      }
-      for (let i = 0; i < 6; i++) {
-        const a = i / 6 * TAU;
-        const st = new THREE.Mesh(r3UnitBox, R3_STONE_MAT);
-        st.position.set(Math.cos(a) * 0.46, 0.12, Math.sin(a) * 0.46);
-        st.scale.set(0.2, 0.2, 0.18);
-        st.rotation.y = a;
-        g.add(st);
-      }
+      g.add(r3Merged(r3FirePitParts(), false, 'fire-pit'));
       const f1 = new THREE.Mesh(r3ConeGeo, R3_FLAME_A); f1.position.y = 0.66; g.add(f1);
       const f2 = new THREE.Mesh(r3ConeGeo, R3_FLAME_B); f2.position.y = 0.69; f2.scale.set(0.64, 0.72, 0.64); g.add(f2);
       const f3 = new THREE.Mesh(r3ConeGeo, R3_FLAME_A); f3.position.set(0.19, 0.58, 0.06); f3.rotation.z = -0.22; f3.scale.set(0.5, 0.66, 0.5); g.add(f3);
+      const f4 = new THREE.Mesh(r3ConeGeo, R3_FLAME_A); f4.position.set(-0.18, 0.56, -0.08); f4.rotation.z = 0.24; f4.scale.set(0.46, 0.6, 0.46); g.add(f4);
+      const f5 = new THREE.Mesh(r3ConeGeo, R3_FLAME_C); f5.position.y = 0.56; f5.scale.set(0.3, 0.42, 0.3); g.add(f5);
       r3FireGroup.add(g);
-      r3FireItems.push({ group: g, tile, flames: [f1, f2, f3], seed: tile.phase || 0 });
+      r3FireItems.push({ group: g, tile, flames: [f1, f2, f3, f4, f5], seed: tile.phase || 0 });
     }
   }
   let nearest = null, nd = 18;
   for (const it of r3FireItems) {
     const s = it.seed;
-    it.flames[0].scale.set(1 + Math.sin(t * 9 + s) * 0.08, 0.9 + 0.17 * (0.5 + 0.5 * Math.sin(t * 11 + s)), 1 + Math.cos(t * 8 + s) * 0.08);
-    it.flames[1].scale.set(0.64 * (1 + Math.cos(t * 10 + s) * 0.07), 0.72 * (0.9 + 0.16 * (0.5 + 0.5 * Math.sin(t * 12 + s + 1.2))), 0.64 * (1 + Math.sin(t * 9 + s) * 0.07));
-    it.flames[2].scale.set(0.5, 0.66 * (0.92 + 0.14 * (0.5 + 0.5 * Math.sin(t * 10 + s + 2))), 0.5);
+    const fl = it.flames;
+    fl[0].scale.set(1 + Math.sin(t * 9 + s) * 0.08, 0.9 + 0.17 * (0.5 + 0.5 * Math.sin(t * 11 + s)), 1 + Math.cos(t * 8 + s) * 0.08);
+    fl[1].scale.set(0.64 * (1 + Math.cos(t * 10 + s) * 0.07), 0.72 * (0.9 + 0.16 * (0.5 + 0.5 * Math.sin(t * 12 + s + 1.2))), 0.64 * (1 + Math.sin(t * 9 + s) * 0.07));
+    fl[2].scale.set(0.5, 0.66 * (0.92 + 0.14 * (0.5 + 0.5 * Math.sin(t * 10 + s + 2))), 0.5);
+    fl[3].scale.set(0.46, 0.6 * (0.9 + 0.16 * (0.5 + 0.5 * Math.sin(t * 11 + s + 3.4))), 0.46);
+    fl[4].scale.set(0.3, 0.42 * (0.9 + 0.2 * (0.5 + 0.5 * Math.sin(t * 13 + s + 0.7))), 0.3);
+    fl[4].position.y = 0.54 + 0.03 * Math.sin(t * 13 + s);
     if (player) {
       const d = Math.hypot(it.tile.x + 0.5 - player.x, it.tile.y + 0.5 - player.y);
       if (d < nd) { nd = d; nearest = it; }
@@ -10990,6 +11859,53 @@ function r3SyncFires(t) {
   } else {
     r3FireLight.intensity = 0;
   }
+}
+
+// ------------------------------- 海皇竞技场结界（对应 2D 版 drawBossBarrier） -------------------------------
+let r3Barrier = null, r3BarrierWorld = null;
+function r3SyncBarrier(t) {
+  const b = world && world.boss;
+  if (!b || b.unlocked || b.defeated) {
+    if (r3Barrier) r3Barrier.visible = false;
+    return;
+  }
+  if (!r3Barrier || r3BarrierWorld !== world) {
+    if (r3Barrier) R3D.scene.remove(r3Barrier);
+    const R = b.barrierRadius;
+    const g = new THREE.Group();
+    g.position.set(r3X(b.x), 0, r3Z(b.y));
+    const wallMat = new THREE.MeshBasicMaterial({ color: 0x7dd4ff, transparent: true, opacity: 0.14, side: THREE.DoubleSide, depthWrite: false });
+    const wall = new THREE.Mesh(new THREE.CylinderGeometry(R, R, 2.2, 72, 1, true), wallMat);
+    wall.position.y = 1.38;
+    wall.renderOrder = 3;
+    g.add(wall);
+    const ringMat = new THREE.MeshBasicMaterial({ color: 0xbef5ff, transparent: true, opacity: 0.6, side: THREE.DoubleSide, depthWrite: false });
+    const ring = new THREE.Mesh(new THREE.RingGeometry(R - 0.09, R + 0.09, 96), ringMat);
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.y = 0.42;
+    ring.renderOrder = 3;
+    g.add(ring);
+    const posts = [];
+    const N = 18;
+    for (let i = 0; i < N; i++) {
+      const a = i / N * TAU;
+      const x = Math.cos(a) * R, z = Math.sin(a) * R;
+      posts.push({ x, y: 0.36, z, sx: 0.5, sy: 0.2, sz: 0.5, color: '#27405f', ry: -a });
+      posts.push({ x, y: 0.98, z, sx: 0.32, sy: 1.1, sz: 0.32, color: '#3a5f86', ry: -a });
+      posts.push({ x, y: 1.68, z, sx: 0.22, sy: 0.3, sz: 0.22, color: '#8cf1ff', ry: -a });
+    }
+    const pm = r3MakeInstanced(posts, r3UnitBoxGrad, r3PropMat, false, false, null);
+    if (pm) { pm.userData.noPick = true; g.add(pm); }
+    g.userData.wallMat = wallMat;
+    g.userData.ringMat = ringMat;
+    R3D.scene.add(g);
+    r3Barrier = g;
+    r3BarrierWorld = world;
+  }
+  r3Barrier.visible = true;
+  const pulse = 0.5 + 0.5 * Math.sin(t * 2.3);
+  r3Barrier.userData.wallMat.opacity = 0.1 + pulse * 0.07;
+  r3Barrier.userData.ringMat.opacity = 0.45 + pulse * 0.3;
 }
 
 // ------------------------------- 交互高亮圈 -------------------------------
@@ -11032,9 +11948,37 @@ function r3SyncHover(t) {
 }
 
 // ------------------------------- 3D 射线拾取 -------------------------------
+// 精细化后实例数量增多，这里改为对每实例包围盒做射线求交（比遍历三角形快一个数量级），
+// 拾取结果结构与 2D 版完全一致：{ kind: 'enemy' | 'obj' | 'tile', ... }。
 const r3Raycaster = new THREE.Raycaster();
 const r3Ndc = new THREE.Vector2();
-const r3PickRoots = [];
+const r3PickPoint = new THREE.Vector3();
+function r3RayHitsBox(ox, oy, oz, dx, dy, dz, b, o) {
+  let tmin = -Infinity, tmax = Infinity;
+  if (Math.abs(dx) < 1e-9) { if (ox < b[o] || ox > b[o + 3]) return -1; }
+  else {
+    let t1 = (b[o] - ox) / dx, t2 = (b[o + 3] - ox) / dx;
+    if (t1 > t2) { const tt = t1; t1 = t2; t2 = tt; }
+    if (t1 > tmin) tmin = t1;
+    if (t2 < tmax) tmax = t2;
+  }
+  if (Math.abs(dy) < 1e-9) { if (oy < b[o + 1] || oy > b[o + 4]) return -1; }
+  else {
+    let t1 = (b[o + 1] - oy) / dy, t2 = (b[o + 4] - oy) / dy;
+    if (t1 > t2) { const tt = t1; t1 = t2; t2 = tt; }
+    if (t1 > tmin) tmin = t1;
+    if (t2 < tmax) tmax = t2;
+  }
+  if (Math.abs(dz) < 1e-9) { if (oz < b[o + 2] || oz > b[o + 5]) return -1; }
+  else {
+    let t1 = (b[o + 2] - oz) / dz, t2 = (b[o + 5] - oz) / dz;
+    if (t1 > t2) { const tt = t1; t1 = t2; t2 = tt; }
+    if (t1 > tmin) tmin = t1;
+    if (t2 < tmax) tmax = t2;
+  }
+  if (tmin > tmax || tmax < 0) return -1;
+  return tmin >= 0 ? tmin : 0;
+}
 R3D.pick = function (clientX, clientY) {
   if (!R3D.ready || !world || !R3D.camera) return null;
   const rect = canvas.getBoundingClientRect();
@@ -11042,30 +11986,53 @@ R3D.pick = function (clientX, clientY) {
   r3Ndc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
   r3Ndc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
   r3Raycaster.setFromCamera(r3Ndc, R3D.camera);
-  r3PickRoots.length = 0;
-  r3PickRoots.push(r3ChunkRoot);
-  if (r3EnemyGroup.children.length) r3PickRoots.push(r3EnemyGroup);
-  const hits = r3Raycaster.intersectObjects(r3PickRoots, true);
-  for (const hit of hits) {
-    const o = hit.object;
-    if (o.isInstancedMesh && hit.instanceId !== undefined && o.userData.tiles) {
-      const tile = o.userData.tiles[hit.instanceId];
-      if (!tile) continue;
-      if (tile.obj && o.userData.props) return { kind: 'obj', tile, point: hit.point };
-      if (!o.userData.props) return { kind: 'tile', tile, point: hit.point };
-      continue;
-    }
-    let cur = o;
-    while (cur) {
-      if (cur.userData && cur.userData.r3Enemy) {
-        const en = cur.userData.r3Enemy;
-        if (enemies.includes(en)) return { kind: 'enemy', enemy: en, point: hit.point };
-        break;
+  const ray = r3Raycaster.ray;
+  const ox = ray.origin.x, oy = ray.origin.y, oz = ray.origin.z;
+  const dx = ray.direction.x, dy = ray.direction.y, dz = ray.direction.z;
+  let bestT = Infinity, bestTile = null, bestKind = null;
+  for (const ch of r3Chunks.values()) {
+    for (const m of [ch.propMesh, ch.terrain.children[0]]) {
+      if (!m || !m.userData.aabb) continue;
+      const bd = m.userData.bounds;
+      if (r3RayHitsBox(ox, oy, oz, dx, dy, dz, bd, 0) < 0) continue;
+      const b = m.userData.aabb, tiles = m.userData.tiles, flags = m.userData.decor;
+      const isProps = !!m.userData.props;
+      for (let i = 0, n = m.count; i < n; i++) {
+        const tt = r3RayHitsBox(ox, oy, oz, dx, dy, dz, b, i * 6);
+        if (tt < 0 || tt >= bestT) continue;
+        if (flags && flags[i]) continue; // 地表装饰不参与拾取
+        const tile = tiles[i];
+        if (!tile) continue;
+        if (isProps) {
+          if (!tile.obj) continue;
+          bestT = tt; bestTile = tile; bestKind = 'obj';
+        } else {
+          bestT = tt; bestTile = tile; bestKind = 'tile';
+        }
       }
-      cur = cur.parent;
     }
   }
-  return null;
+  let result = null;
+  if (bestTile) {
+    r3PickPoint.set(ox + dx * bestT, oy + dy * bestT, oz + dz * bestT);
+    result = { kind: bestKind, tile: bestTile, point: r3PickPoint };
+  }
+  if (r3EnemyGroup.children.length) {
+    const hits = r3Raycaster.intersectObject(r3EnemyGroup, true);
+    for (const hit of hits) {
+      if (bestTile && hit.distance >= bestT) break;
+      let cur = hit.object;
+      while (cur) {
+        if (cur.userData && cur.userData.r3Enemy) {
+          const en = cur.userData.r3Enemy;
+          if (enemies.includes(en)) return { kind: 'enemy', enemy: en, point: hit.point };
+          break;
+        }
+        cur = cur.parent;
+      }
+    }
+  }
+  return result;
 };
 
 // ------------------------------- 主渲染 -------------------------------
@@ -11080,6 +12047,7 @@ R3D.render = function (t) {
   r3SyncEnemies(t);
   r3SyncArmies(t);
   r3SyncFires(t);
+  r3SyncBarrier(t);
   r3SyncParticles();
   r3SyncTracers();
   r3SyncGuideMarker(t);
@@ -11107,6 +12075,7 @@ window.__ISLAND3D__ = {
   get pickAt() { return R3D.pick; },
   get ready() { return R3D.ready; },
   get parts() { return partCounts(); },
+  get detail() { return r3Detail; },
   get chunkDebug() {
     const out = [];
     for (const [key, ch] of r3Chunks) {
@@ -11124,6 +12093,7 @@ function partCounts() {
     armyUnits: r3ArmyUnits.size,
     armies: r3ArmyBases.size,
     fires: r3FireItems.length,
+    detail: r3Detail,
     renderer: R3D.renderer ? R3D.renderer.info.render : null,
   };
 }
